@@ -15,6 +15,13 @@ class ResumeCheckpoint:
     active_target: Waypoint | None
 
 
+@dataclass(frozen=True)
+class RouteProgress:
+    completed_segment_indices: tuple[int, ...]
+    active_segment_index: int | None
+    total_segments: int
+
+
 @dataclass
 class MissionExecution:
     execution_id: str
@@ -32,3 +39,4 @@ class MissionExecution:
     hold_reason: HoldReason | None = None
     active_revisit_candidate_id: str | None = None
     manual_control_ready: bool = False
+    route_progress: RouteProgress | None = None

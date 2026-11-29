@@ -26,6 +26,7 @@ from app.geospatial.terrain_navigation import (
 )
 from app.geospatial.route_planning import generate_route
 from app.geospatial.search_area_validation import validate_search_area
+from app.mission.route_progress import RouteProgressTracker
 from app.mission.manual_input_safety import (
     ManualInputFrame, ManualInputSafety, ManualSafetyLimits,
     ManualSafetyDecision, NEUTRAL_VELOCITY,
@@ -147,6 +148,7 @@ class MissionService:
         self._state = MissionState.IDLE
         self._proposed_plan: MissionPlan | None = None
         self._current_execution: MissionExecution | None = None
+        self._route_progress: RouteProgressTracker | None = None
 
         # route previews have their own lock, mission actions share one lock
         # so pause, stop, and resume cannot overlap
@@ -362,6 +364,10 @@ class MissionService:
             )
 
             self._current_execution = execution
+            self._route_progress = RouteProgressTracker(
+                plan.route.waypoints,
+                3.0 if self._terrain_grid is not None else 2 * self._target_reached_tolerance_m,
+            )
             self._set_state(MissionState.PREFLIGHT_CHECK)
             self._return_terminal_state = None
             self._resuming_to_checkpoint = False
@@ -1587,6 +1593,8 @@ class MissionService:
         if target is None:
             return
         if not self._target_reached(sample, target):
+            if self._route_progress is not None and not self._resuming_to_checkpoint:
+                self._route_progress.observe(sample, len(execution.completed_targets))
             self._log_long_target_wait(execution, sample, target)
             return
 
@@ -1605,10 +1613,14 @@ class MissionService:
             execution.active_target = checkpoint.active_target
             self._active_target_sent_at_utc = datetime.now(timezone.utc)
             self._resuming_to_checkpoint = False
+            if self._route_progress is not None:
+                self._route_progress.observe(sample, len(execution.completed_targets))
             self._publish_execution()
             return
 
         logger.info("Mission %s reached waypoint %s", execution.execution_id, len(execution.completed_targets) + 1)
+        if self._route_progress is not None:
+            self._route_progress.reached(len(execution.completed_targets), sample)
         execution.completed_targets.append(target)
         plan = self._require_current_plan(execution.plan_id)
 
@@ -1961,6 +1973,8 @@ class MissionService:
                     self._last_guidance_target = None
                     self._last_guidance_sent_at = None
                     await self._guide_search(execution, sample, vehicle, force=True)
+                    if self._route_progress is not None:
+                        self._route_progress.observe(sample, len(execution.completed_targets))
                     execution.flight_activity = FlightActivity.SEARCHING
                     execution.active_target = plan.route.waypoints[
                         self._navigation_commands[self._navigation_index].visible_index
@@ -1972,9 +1986,13 @@ class MissionService:
             end = next(i for i, command in enumerate(self._navigation_commands)
                        if command.visible_index == visible and command.completes_visible)
             if not self._terrain_target_reached(sample, self._navigation_commands[end].target):
+                if self._route_progress is not None:
+                    self._route_progress.observe(sample, visible)
                 await self._guide_search(execution, sample, vehicle)
                 self._log_long_target_wait(execution, sample, self._navigation_commands[end].target)
                 return
+            if self._route_progress is not None:
+                self._route_progress.reached(visible, sample)
             execution.completed_targets.append(plan.route.waypoints[visible])
             logger.info("Mission %s reached waypoint %s", execution.execution_id, visible + 1)
             self._navigation_index = end + 1
@@ -2273,9 +2291,26 @@ class MissionService:
             self._publish_execution()
 
     def _publish_execution(self) -> None:
-        if self._mission_hub is not None and self._current_execution is not None:
+        execution = self._current_execution
+        if execution is None:
+            return
+        if self._route_progress is not None:
+            searching = (
+                execution.state == MissionState.RUNNING
+                and execution.flight_activity == FlightActivity.SEARCHING
+                and execution.active_target is not None
+                and not self._resuming_to_checkpoint
+                and not self._recovery_commands
+                and self._background_execution_error is None
+            )
+            if not searching:
+                self._route_progress.suspend()
+            execution.route_progress = self._route_progress.snapshot(
+                len(execution.completed_targets), searching,
+            )
+        if self._mission_hub is not None:
             self._mission_hub.publish(
-                self._current_execution, runtime_error=self._background_execution_error
+                execution, runtime_error=self._background_execution_error
             )
 
     def _raise_action_not_allowed(self, action: str) -> None:
