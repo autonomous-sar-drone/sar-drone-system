@@ -80,7 +80,7 @@ class PoseHistory:
             return
         self._attitudes.append(att)
 
-    def at_capture(self, capture_unix_ms: int) -> AircraftPose | None:
+    def at_capture(self, capture_unix_ms: int, *, allow_below_home: bool = False) -> AircraftPose | None:
         if not self._positions or not self._attitudes:
             return None
         # In a tie, prefer the more recently received sample.
@@ -90,7 +90,7 @@ class PoseHistory:
                 or abs(att.at_unix_ms - capture_unix_ms) > self.attitude_max_age_ms
                 or abs(pos.boot_ms - att.boot_ms) > self.boot_skew_ms):
             return None
-        # Require a reasonable height above the flat home-ground plane.
-        if not 0 < pos.alt_m <= 500:
+        # Terrain projection checks clearance against mapped ground instead.
+        if not -500 <= pos.alt_m <= 500 or (not allow_below_home and pos.alt_m <= 0):
             return None
         return AircraftPose(pos.lat, pos.lon, pos.alt_m, att.roll, att.pitch, att.yaw)

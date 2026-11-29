@@ -9,24 +9,10 @@ import math
 from app.domain.models.detection import EstimatedPersonLocation, PixelBoundingBox
 from app.vehicle.pose_history import AircraftPose, PoseHistory
 from app.vision.camera_frame import CapturedFrame
-from app.vision.camera_geometry import CameraGeometry
+from app.vision.camera_geometry import CameraGeometry, body_to_ned
 
 EARTH_RADIUS_M = 6378137.0
 MAX_GROUND_DISTANCE_M = 500.0
-
-
-def _body_to_ned(x: float, y: float, z: float, pose: AircraftPose) -> tuple[float, float, float]:
-    # Roll about forward, pitch positive nose-up, yaw clockwise from north.
-    cr, sr = math.cos(pose.roll_rad), math.sin(pose.roll_rad)
-    cp, sp = math.cos(pose.pitch_rad), math.sin(pose.pitch_rad)
-    cy, sy = math.cos(pose.yaw_rad), math.sin(pose.yaw_rad)
-    # Rz(yaw) Ry(pitch) Rx(roll), in NED/FRD axes.
-    xx = x
-    yy = cr * y - sr * z
-    zz = sr * y + cr * z
-    x2 = cp * xx + sp * zz
-    z2 = -sp * xx + cp * zz
-    return cy * x2 - sy * yy, sy * x2 + cy * yy, z2
 
 
 def project_flat_ground(
@@ -52,8 +38,8 @@ def project_flat_ground(
     rx = ca - py * sa
     ry = px
     rz = sa + py * ca
-    ray_n, ray_e, ray_d = _body_to_ned(rx, ry, rz, pose)
-    mount_n, mount_e, mount_d = _body_to_ned(
+    ray_n, ray_e, ray_d = body_to_ned(rx, ry, rz, pose)
+    mount_n, mount_e, mount_d = body_to_ned(
         geometry.mount_forward_m, -geometry.mount_left_m, -geometry.mount_up_m, pose,
     )
     if ray_d <= 1e-5:

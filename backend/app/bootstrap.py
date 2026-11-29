@@ -1,3 +1,5 @@
+import asyncio
+import os
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 
@@ -57,6 +59,7 @@ from app.vision.candidate_publisher import CandidatePublisher, CandidatePublicat
 from app.vehicle.pose_history import PoseHistory
 from app.vision.camera_geometry import load_camera_geometry
 from app.vision.person_localization import PersonLocalizer
+from app.vision.camera_footprint import log_live_footprints
 
 
 @asynccontextmanager
@@ -67,7 +70,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     pose_history = PoseHistory()
     vehicle = MavlinkVehicle(connection=connection, telemetry_hub=telemetry_hub,
                              pose_history=pose_history)
-    localizer = PersonLocalizer(pose_history, load_camera_geometry())
+    camera_geometry = load_camera_geometry()
+    localizer = PersonLocalizer(pose_history, camera_geometry)
 
     camera_receiver = CameraReceiver(host=CAMERA_RECEIVER_HOST, port=CAMERA_RECEIVER_PORT)
     person_detector = YoloPersonTracker(
@@ -148,6 +152,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.candidate_worker = candidate_worker
     app.state.camera_watchdog = camera_watchdog
 
+    footprint_debug_task = None
     try:
         # one MAVLink reader handles aircraft messages and forwards position samples
         # to TelemetryHub, separate receivers could consume each other's messages
@@ -157,8 +162,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         candidate_worker.start()  # subscribe before first inference can be emitted
         await vision_runtime.start()
         camera_watchdog.start()
+        if os.getenv("SAR_FOOTPRINT_DEBUG") == "1":
+            footprint_debug_task = asyncio.create_task(log_live_footprints(
+                camera_receiver, pose_history, camera_geometry,
+                terrain_readiness.ready_grid, vision_runtime.camera_ready,
+            ))
         yield
     finally:
+        if footprint_debug_task is not None:
+            footprint_debug_task.cancel()
+            await asyncio.gather(footprint_debug_task, return_exceptions=True)
         # stop the safety observer before stopping mission/vehicle control
         await camera_watchdog.stop()
         await terrain_readiness.stop()
