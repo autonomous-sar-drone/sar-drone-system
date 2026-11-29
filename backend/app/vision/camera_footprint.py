@@ -107,9 +107,14 @@ class TerrainCameraFootprint:
 
 def project_footprint(grid: TerrainGrid, pose: AircraftPose,
                       geometry: CameraGeometry) -> TerrainCameraFootprint | None:
+    return project_footprint_diagnostic(grid, pose, geometry)[0]
+
+
+def project_footprint_diagnostic(grid: TerrainGrid, pose: AircraftPose,
+                                 geometry: CameraGeometry) -> tuple[TerrainCameraFootprint | None, str | None]:
     if not all(map(math.isfinite, (pose.latitude_deg, pose.longitude_deg, pose.relative_altitude_m,
                                    pose.roll_rad, pose.pitch_rad, pose.yaw_rad))):
-        return None
+        return None, "nonfinite_pose"
 
     def rotate(x: float, y: float, z: float) -> Point3:
         n, e, d = body_to_ned(x, y, z, pose)
@@ -118,13 +123,13 @@ def project_footprint(grid: TerrainGrid, pose: AircraftPose,
     try:
         n, w = grid.geo_to_local(pose.latitude_deg, pose.longitude_deg)
         if pose.relative_altitude_m <= grid.height_local(n, w):
-            return None
+            return None, "aircraft_at_or_below_ground"
         mount = rotate(geometry.mount_forward_m, -geometry.mount_left_m, -geometry.mount_up_m)
         origin = (n + mount[0], w + mount[1], pose.relative_altitude_m + mount[2])
         if origin[2] <= grid.height_local(*origin[:2]):
-            return None
+            return None, "camera_at_or_below_ground"
     except ValueError:
-        return None
+        return None, "pose_outside_terrain"
     angle = math.radians(geometry.pitch_down_deg)
     ca, sa = math.cos(angle), math.sin(angle)
     forward, right, down = rotate(ca, 0, sa), rotate(0, 1, 0), rotate(-sa, 0, ca)
@@ -133,7 +138,7 @@ def project_footprint(grid: TerrainGrid, pose: AircraftPose,
     rays = [tuple(f + x * r + y * d for f, r, d in zip(forward, right, down))
             for x, y in ((-th, -tv), (th, -tv), (th, tv), (-th, tv))]
     if any(ray[2] >= -1e-5 for ray in rays):
-        return None  # no partial extrapolated footprint across the horizon
+        return None, "camera_horizon"  # no partial extrapolation
     corners = []
     for ray in rays:
         # Limit to the known grid and maximum horizontal range before raycasting.
@@ -145,11 +150,11 @@ def project_footprint(grid: TerrainGrid, pose: AircraftPose,
         # Vertical rays also need a finite bottom; the local altitude bound is conservative.
         depth = min(depth, 1000 / -ray[2])
         if depth <= 0:
-            return None
+            return None, "ray_outside_terrain"
         end = tuple(a + depth * d for a, d in zip(origin, ray))
         hit = first_terrain_hit(grid, origin, end)
         if hit is None or hit <= 0:
-            return None
+            return None, "ray_no_terrain_hit"
         corners.append(tuple(a + hit * depth * d for a, d in zip(origin[:2], ray[:2])))
 
     # Bounds must include possible interior ground hits, not just the four corner
@@ -165,28 +170,40 @@ def project_footprint(grid: TerrainGrid, pose: AircraftPose,
         origin[axis] + sign * min(MAX_RANGE_M, max(0., max(sign * ray[axis] for ray in rays) * max_depth))
         for sign in (-1, 1) for axis in (0, 1)
     )
-    return TerrainCameraFootprint(grid, origin, forward, right, down, th, tv, tuple(corners), bounds)
+    return TerrainCameraFootprint(grid, origin, forward, right, down, th, tv, tuple(corners), bounds), None
+
+
+def capture_pose(frame: CapturedFrame, history: PoseHistory, geometry: CameraGeometry,
+                 grid: TerrainGrid | None, *, now_unix_ms: int) -> tuple[AircraftPose | None, str | None]:
+    if grid is None:
+        return None, 'terrain_unavailable'
+    if (frame.source_id != geometry.source_id or
+            (frame.width, frame.height) != (geometry.image_width_px, geometry.image_height_px) or
+            (frame.horizontal_fov_rad is not None and
+             abs(frame.horizontal_fov_rad - geometry.horizontal_fov_rad) > .002)):
+        return None, 'camera_calibration_mismatch'
+    age = now_unix_ms - frame.capture_unix_ms
+    if not -100 <= age <= 1000:
+        return None, f'frame_age={age}ms'
+    return history.lookup_at_capture(frame.capture_unix_ms, allow_below_home=True)
+
+
+def project_frame(frame: CapturedFrame, grid: TerrainGrid, pose: AircraftPose,
+                  geometry: CameraGeometry) -> tuple[TerrainCameraFootprint | None, str | None]:
+    try:
+        with Image.open(BytesIO(frame.jpeg_bytes)) as image:
+            if image.format != 'JPEG' or image.size != (frame.width, frame.height):
+                return None, 'frame_format_or_dimensions'
+            image.load()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None, 'frame_decode_failed'
+    return project_footprint_diagnostic(grid, pose, geometry)
 
 
 def footprint_at_capture(frame: CapturedFrame, history: PoseHistory, geometry: CameraGeometry,
                          grid: TerrainGrid | None, *, now_unix_ms: int) -> TerrainCameraFootprint | None:
-    if (grid is None or frame.source_id != geometry.source_id or
-            (frame.width, frame.height) != (geometry.image_width_px, geometry.image_height_px) or
-            (frame.horizontal_fov_rad is not None and
-             abs(frame.horizontal_fov_rad - geometry.horizontal_fov_rad) > .002) or
-            not -100 <= now_unix_ms - frame.capture_unix_ms <= 1000):
-        return None
-    pose = history.at_capture(frame.capture_unix_ms, allow_below_home=True)
-    if pose is None:
-        return None
-    try:
-        with Image.open(BytesIO(frame.jpeg_bytes)) as image:
-            if image.format != 'JPEG' or image.size != (frame.width, frame.height):
-                return None
-            image.load()
-    except (OSError, ValueError, Image.DecompressionBombError):
-        return None
-    return project_footprint(grid, pose, geometry)
+    pose, _ = capture_pose(frame, history, geometry, grid, now_unix_ms=now_unix_ms)
+    return project_frame(frame, grid, pose, geometry)[0] if pose is not None else None
 
 
 async def log_live_footprints(receiver, history: PoseHistory, geometry: CameraGeometry,
@@ -202,13 +219,16 @@ async def log_live_footprints(receiver, history: PoseHistory, geometry: CameraGe
         await asyncio.sleep(1)
         frame = receiver.latest()
         grid = ready_grid()
-        footprint = (footprint_at_capture(frame, history, geometry, grid,
-                                         now_unix_ms=time.time_ns() // 1_000_000)
-                     if frame is not None and camera_ready() else None)
+        footprint, reason = None, 'camera_not_ready'
+        if frame is not None and camera_ready():
+            pose, reason = capture_pose(frame, history, geometry, grid, now_unix_ms=time.time_ns() // 1_000_000)
+            if pose is not None:
+                footprint, reason = project_frame(frame, grid, pose, geometry)
         if footprint is None:
-            if previous != 'unavailable':
-                log.info('Footprint unavailable: no valid fresh calibrated frame, pose or terrain projection')
-            previous = 'unavailable'
+            category = reason.split('=')[0] if reason else 'unknown'
+            if previous != category:
+                log.info('Footprint unavailable: %s', reason)
+            previous = category
             continue
         key = (frame.source_id, frame.frame_id, frame.capture_unix_ms)
         if key == previous:

@@ -34,6 +34,7 @@ from app.core.config import (
     TARGET_ALTITUDE_TOLERANCE_M,
     TARGET_REACHED_TOLERANCE_M,
     SAR_TERRAIN_JSON,
+    SAR_COVERAGE_CELL_SIZE_M,
     SAR_TERRAIN_CATALOG,
     SAR_TERRAIN_HOME_DATUM,
     SAR_TERRAIN_WAYPOINT_SPACING_M,
@@ -60,6 +61,8 @@ from app.vehicle.pose_history import PoseHistory
 from app.vision.camera_geometry import load_camera_geometry
 from app.vision.person_localization import PersonLocalizer
 from app.vision.camera_footprint import log_live_footprints
+from app.coverage.store import CoverageStore
+from app.coverage.worker import CoverageWorker
 
 
 @asynccontextmanager
@@ -152,6 +155,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.candidate_worker = candidate_worker
     app.state.camera_watchdog = camera_watchdog
 
+    coverage_store = CoverageStore(SAR_COVERAGE_CELL_SIZE_M)
+    coverage_worker = CoverageWorker(
+        coverage_store, mission_service, camera_receiver, pose_history, camera_geometry,
+        terrain_readiness.valid_home, terrain_readiness.ready_grid, vision_runtime.camera_ready,
+        debug=os.getenv("SAR_FOOTPRINT_DEBUG") == "1",
+    )
+    app.state.coverage_store = coverage_store
     footprint_debug_task = None
     try:
         # one MAVLink reader handles aircraft messages and forwards position samples
@@ -162,6 +172,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         candidate_worker.start()  # subscribe before first inference can be emitted
         await vision_runtime.start()
         camera_watchdog.start()
+        coverage_worker.start()
         if os.getenv("SAR_FOOTPRINT_DEBUG") == "1":
             footprint_debug_task = asyncio.create_task(log_live_footprints(
                 camera_receiver, pose_history, camera_geometry,
@@ -169,6 +180,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             ))
         yield
     finally:
+        await coverage_worker.stop()
         if footprint_debug_task is not None:
             footprint_debug_task.cancel()
             await asyncio.gather(footprint_debug_task, return_exceptions=True)

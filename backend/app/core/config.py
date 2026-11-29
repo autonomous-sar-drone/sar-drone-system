@@ -85,3 +85,5 @@ SAR_TERRAIN_LOOKAHEAD_M: float = float(os.getenv("SAR_TERRAIN_LOOKAHEAD_M", "8.0
 SAR_RTL_MIN_HOME_ALTITUDE_M: float = float(os.getenv("SAR_RTL_MIN_HOME_ALTITUDE_M", "50.0"))
 SAR_RTL_MIN_CLEARANCE_M: float = float(os.getenv("SAR_RTL_MIN_CLEARANCE_M", "20.0"))
 SAR_RTL_TERRAIN_MARGIN_M: float = float(os.getenv("SAR_RTL_TERRAIN_MARGIN_M", "5.0"))
+
+SAR_COVERAGE_CELL_SIZE_M: float = float(os.getenv("SAR_COVERAGE_CELL_SIZE_M", "2.0"))

@@ -149,6 +149,8 @@ class MissionService:
         self._proposed_plan: MissionPlan | None = None
         self._current_execution: MissionExecution | None = None
         self._route_progress: RouteProgressTracker | None = None
+        self._coverage_window: tuple[str, str, int, int] | None = None
+        self._coverage_interval_id = 0
 
         # route previews have their own lock, mission actions share one lock
         # so pause, stop, and resume cannot overlap
@@ -179,6 +181,19 @@ class MissionService:
                 capture_unix_ms > int(datetime.now(timezone.utc).timestamp() * 1000) + 250):
             return None
         return execution.execution_id
+
+    def coverage_window(self) -> tuple[str, str, int, int] | None:
+        """Current continuous autonomous search interval (execution, plan, UTC start ms, interval ID)."""
+        execution, plan = self._current_execution, self._proposed_plan
+        if (self._action_lock.locked() or execution is None or plan is None or
+                execution.plan_id != plan.plan_id or self._coverage_window is None or
+                execution.state != MissionState.RUNNING or execution.flight_activity != FlightActivity.SEARCHING or
+                not 0 < len(execution.completed_targets) < len(plan.route.waypoints) or
+                self._recovery_commands or self._resuming_to_checkpoint or
+                self._background_execution_error is not None or self._vehicle is None):
+            return None
+        status = self._vehicle.get_status()
+        return self._coverage_window if status.connected and status.armed and status.flight_mode == "GUIDED" else None
 
     @property
     def state(self) -> MissionState:
@@ -2308,6 +2323,15 @@ class MissionService:
             execution.route_progress = self._route_progress.snapshot(
                 len(execution.completed_targets), searching,
             )
+        progress = execution.route_progress
+        if progress is None or progress.active_segment_index is None:
+            self._coverage_window = None
+        elif (self._coverage_window is None or
+              self._coverage_window[:2] != (execution.execution_id, execution.plan_id)):
+            # Do not credit frames captured before the first eligible search leg or during a diversion.
+            self._coverage_interval_id += 1
+            self._coverage_window = (execution.execution_id, execution.plan_id,
+                                     time.time_ns() // 1_000_000 + 1, self._coverage_interval_id)
         if self._mission_hub is not None:
             self._mission_hub.publish(
                 execution, runtime_error=self._background_execution_error

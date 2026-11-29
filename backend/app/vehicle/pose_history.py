@@ -81,16 +81,25 @@ class PoseHistory:
         self._attitudes.append(att)
 
     def at_capture(self, capture_unix_ms: int, *, allow_below_home: bool = False) -> AircraftPose | None:
+        pose, _ = self.lookup_at_capture(capture_unix_ms, allow_below_home=allow_below_home)
+        return pose
+
+    def lookup_at_capture(self, capture_unix_ms: int, *, allow_below_home: bool = False) -> tuple[AircraftPose | None, str | None]:
         if not self._positions or not self._attitudes:
-            return None
+            return None, 'pose_missing'
         # In a tie, prefer the more recently received sample.
         pos = min(reversed(self._positions), key=lambda sample: abs(sample.at_unix_ms - capture_unix_ms))
         att = min(reversed(self._attitudes), key=lambda sample: abs(sample.at_unix_ms - capture_unix_ms))
-        if (abs(pos.at_unix_ms - capture_unix_ms) > self.position_max_age_ms
-                or abs(att.at_unix_ms - capture_unix_ms) > self.attitude_max_age_ms
-                or abs(pos.boot_ms - att.boot_ms) > self.boot_skew_ms):
-            return None
+        position_age = abs(pos.at_unix_ms - capture_unix_ms)
+        attitude_age = abs(att.at_unix_ms - capture_unix_ms)
+        skew = abs(pos.boot_ms - att.boot_ms)
+        if position_age > self.position_max_age_ms:
+            return None, f'position_age={position_age}ms'
+        if attitude_age > self.attitude_max_age_ms:
+            return None, f'attitude_age={attitude_age}ms'
+        if skew > self.boot_skew_ms:
+            return None, f'pose_boot_skew={skew}ms'
         # Terrain projection checks clearance against mapped ground instead.
         if not -500 <= pos.alt_m <= 500 or (not allow_below_home and pos.alt_m <= 0):
-            return None
-        return AircraftPose(pos.lat, pos.lon, pos.alt_m, att.roll, att.pitch, att.yaw)
+            return None, 'pose_altitude_invalid'
+        return AircraftPose(pos.lat, pos.lon, pos.alt_m, att.roll, att.pitch, att.yaw), None

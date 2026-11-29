@@ -125,6 +125,9 @@ class TerrainReadiness:
             return None
         return home
 
+    def valid_home(self) -> HomePosition | None:
+        return self._valid_home()
+
     @property
     def status(self) -> TerrainStatus:
         if self._result.state == 'UNAVAILABLE':
