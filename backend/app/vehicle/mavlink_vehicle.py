@@ -8,7 +8,7 @@ from typing import Any
 from pymavlink import mavutil
 
 from app.domain.models.route import AltitudeReference, Waypoint
-from app.domain.models.vehicle_status import VehicleStatus
+from app.domain.models.vehicle_status import HomePosition, VehicleStatus
 from app.runtime.telemetry_hub import TelemetryHub
 from app.vehicle.errors import VehicleCommandError
 from app.vehicle.mavlink_telemetry import normalize_global_position_int
@@ -58,6 +58,8 @@ class MavlinkVehicle:
         self._armed = False
         self._flight_mode: str | None = None
         self._last_heartbeat_utc: datetime | None = None
+        self._home_position: HomePosition | None = None
+        self._gps_fix_received_s: float | None = None
 
         # command waits wake up when a heartbeat reports a mode or arm change
         self._status_condition = asyncio.Condition()
@@ -88,6 +90,28 @@ class MavlinkVehicle:
             armed=self._armed,
             flight_mode=self._flight_mode,
             last_heartbeat_utc=self._last_heartbeat_utc,
+        )
+
+    def get_home_position(self) -> HomePosition | None:
+        return self._home_position if self.get_status().connected else None
+
+    def gps_fix_valid(self) -> bool:
+        return (self.get_status().connected and self._gps_fix_received_s is not None and
+                0 <= time.monotonic() - self._gps_fix_received_s <= 3)
+
+    def request_home_position(self) -> None:
+        self._ensure_connected()
+        self._connection.mav.command_long_send(
+            self._connection.target_system, self._connection.target_component,
+            _get_mavlink().MAV_CMD_GET_HOME_POSITION, 0,
+            0, 0, 0, 0, 0, 0, 0,
+        )
+        # Refresh the GPS fix on each home poll, before its freshness expires.
+        # Some links supply GPS_RAW_INT only in response to a request.
+        self._connection.mav.command_long_send(
+            self._connection.target_system, self._connection.target_component,
+            _get_mavlink().MAV_CMD_REQUEST_MESSAGE, 0,
+            _get_mavlink().MAVLINK_MSG_ID_GPS_RAW_INT, 0, 0, 0, 0, 0, 0,
         )
 
     async def start(self, telemetry_rate_hz: float = 2.0) -> None:
@@ -387,6 +411,30 @@ class MavlinkVehicle:
     async def _dispatch_message(self, message: Any) -> None:
         message_type = message.get_type()
 
+        if message_type in ("HOME_POSITION", "GPS_RAW_INT", "GLOBAL_POSITION_INT"):
+            if (message.get_srcSystem() != self._connection.target_system or
+                    message.get_srcComponent() != _get_mavlink().MAV_COMP_ID_AUTOPILOT1):
+                return
+
+        if message_type == "HOME_POSITION":
+            if -850000000 < message.latitude < 850000000 and -1800000000 < message.longitude < 1800000000:
+                if message.latitude == 0 and message.longitude == 0:
+                    self._home_position = None
+                    return
+                self._home_position = HomePosition(message.latitude / 1e7,
+                                                   message.longitude / 1e7,
+                                                   message.altitude / 1000,
+                                                   time.monotonic())
+            else:
+                self._home_position = None
+            return
+
+        if message_type == "GPS_RAW_INT":
+            valid = (3 <= message.fix_type <= 8 and -900000000 < message.lat < 900000000 and
+                     -1800000000 < message.lon < 1800000000 and (message.lat != 0 or message.lon != 0))
+            self._gps_fix_received_s = time.monotonic() if valid else None
+            return
+
         if message_type == "GLOBAL_POSITION_INT":
             if self._pose_history is not None:
                 self._pose_history.add_position(message)
@@ -436,6 +484,9 @@ class MavlinkVehicle:
         flight_mode = mavutil.mode_string_v10(message)
 
         async with self._status_condition:
+            if not self.get_status().connected:
+                self._home_position = None
+                self._gps_fix_received_s = None
             self._armed = armed
             self._flight_mode = flight_mode
             self._last_heartbeat_utc = datetime.now(timezone.utc)

@@ -37,8 +37,18 @@ and SHA-256. Probe selects local tiles and prepares a home-relative 4 m grid
 for a 5 km square by default (adjust with --radius-m). Missing data rejects
 preparation. The installed files must remain unchanged; re-index when updated.
 Simulator grids remain separate and must match the selected Webots world.
-Runtime GPS/readiness integration is implemented separately; probe is not a
-flight authorization or a measured physical-altitude/obstacle clearance check.
+Probe is not a flight authorization or a measured physical-altitude/obstacle
+clearance check.
+
+For field configuration, set SAR_TERRAIN_CATALOG to the installed catalog's
+absolute path and remove SAR_TERRAIN_JSON. Set SAR_TERRAIN_HOME_DATUM to NAVD88
+only if the vehicle's home altitude reference has been independently verified
+as compatible. On connection, the backend waits for fresh GPS and reported
+home, prepares terrain locally, and exposes GET /api/terrain/status. Flight
+requires valid terrain and a mapped launch surface; native RTL remains available.
+For Webots, unset SAR_TERRAIN_CATALOG and keep SAR_TERRAIN_JSON pointing to the
+exact terrain grid for the active world. AGL is mapped bare-earth clearance,
+not measured obstacle clearance. Field operation has not been flight-validated.
 
 ## Generate a new geographic Webots world
 

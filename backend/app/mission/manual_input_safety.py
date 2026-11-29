@@ -133,10 +133,13 @@ class ManualInputSafety:
     """
 
     def __init__(self, terrain: TerrainGrid, execution_id: str, control_epoch: str,
-                 limits: ManualSafetyLimits | None = None) -> None:
+                 limits: ManualSafetyLimits | None = None, *, boundary_margin_m: float = 0) -> None:
         if not execution_id or not control_epoch:
             raise ValueError("Manual session needs execution and control epoch")
+        if not math.isfinite(boundary_margin_m) or boundary_margin_m < 0:
+            raise ValueError("Invalid terrain boundary margin")
         self.terrain = terrain
+        self.boundary_margin_m = boundary_margin_m
         self.execution_id = execution_id
         self.control_epoch = control_epoch
         self.limits = limits or ManualSafetyLimits()
@@ -277,10 +280,14 @@ class ManualInputSafety:
                 travel_m = self.limits.terrain_lookahead_s
                 # Inspect the anticipated path, not only ground beneath the drone.
                 for fraction in (0.25, 0.5, 0.75, 1.0):
-                    height = self.terrain.height_local(
-                        north + north_mps * travel_m * fraction,
-                        west + west_mps * travel_m * fraction,
-                    )
+                    future_north = north + north_mps * travel_m * fraction
+                    future_west = west + west_mps * travel_m * fraction
+                    if self.boundary_margin_m and (
+                        abs(future_north) > max(abs(north), self.terrain.width_m / 2 - self.boundary_margin_m) or
+                        abs(future_west) > max(abs(west), self.terrain.height_m / 2 - self.boundary_margin_m)
+                    ):
+                        raise ValueError("Manual movement exceeds terrain safety margin")
+                    height = self.terrain.height_local(future_north, future_west)
                     low_ground = min(low_ground, height)
                     high_ground = max(high_ground, height)
         except (ValueError, OverflowError):

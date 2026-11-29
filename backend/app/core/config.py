@@ -67,10 +67,12 @@ VISION_CANDIDATE_CONFIRMATION_S: float = float(os.getenv("VISION_CANDIDATE_CONFI
 VISION_CANDIDATE_GRACE_S: float = float(os.getenv("VISION_CANDIDATE_GRACE_S", "2.0"))
 VISION_CANDIDATE_MIN_OBSERVATIONS: int = int(os.getenv("VISION_CANDIDATE_MIN_OBSERVATIONS", "2"))
 
-# Saved Manor terrain grid used by autonomous navigation.
-SAR_TERRAIN_JSON: str = os.getenv(
+# Simulator grid by default; a preinstalled catalog selects field mode.
+SAR_TERRAIN_CATALOG: str | None = os.getenv("SAR_TERRAIN_CATALOG") or None
+SAR_TERRAIN_HOME_DATUM: str | None = os.getenv("SAR_TERRAIN_HOME_DATUM")
+SAR_TERRAIN_JSON: str | None = os.getenv(
     "SAR_TERRAIN_JSON",
-    str(Path(__file__).resolve().parents[3] /
+    None if SAR_TERRAIN_CATALOG else str(Path(__file__).resolve().parents[3] /
         "tools/terrain/reference/manor_prairie_240_flight_v2_terrain.json"),
 )
 SAR_TERRAIN_WAYPOINT_SPACING_M: float = float(

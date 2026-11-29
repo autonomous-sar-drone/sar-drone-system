@@ -143,6 +143,12 @@ class FakeGlobalPositionInt:
     def get_type(self) -> str:
         return "GLOBAL_POSITION_INT"
 
+    def get_srcSystem(self) -> int:
+        return 1
+
+    def get_srcComponent(self) -> int:
+        return 1
+
 
 @pytest.fixture(autouse=True)
 def fake_mode_string(
@@ -761,3 +767,91 @@ async def test_manual_vehicle_adapter_refuses_commands_above_speed_limits(values
     with pytest.raises(ValueError, match="limits"):
         await vehicle.send_manual_velocity(*values)
     assert connection.mav.local_target_calls == []
+
+
+class FakeTerrainReference:
+    def __init__(self, kind, *, system=1, component=1, fix=3):
+        self.kind = kind
+        self.system = system
+        self.component = component
+        self.latitude = self.lat = 310058400
+        self.longitude = self.lon = -984521800
+        self.altitude = 365400
+        self.fix_type = fix
+
+    def get_type(self):
+        return self.kind
+
+    def get_srcSystem(self):
+        return self.system
+
+    def get_srcComponent(self):
+        return self.component
+
+
+@pytest.mark.asyncio
+async def test_terrain_reference_requires_autopilot_and_fresh_gps_fix():
+    vehicle, connection, _ = make_vehicle()
+    await vehicle._dispatch_message(FakeHeartbeat("GUIDED"))
+    vehicle.request_home_position()
+    assert connection.mav.command_long_calls[0][2] == MAVLINK.MAV_CMD_GET_HOME_POSITION
+    assert connection.mav.command_long_calls[1][2] == MAVLINK.MAV_CMD_REQUEST_MESSAGE
+    await vehicle._dispatch_message(FakeTerrainReference("HOME_POSITION", system=255))
+    assert vehicle.get_home_position() is None
+    await vehicle._dispatch_message(FakeTerrainReference("HOME_POSITION"))
+    home = vehicle.get_home_position()
+    assert home.latitude_deg == pytest.approx(31.00584)
+    assert home.longitude_deg == pytest.approx(-98.45218)
+    assert home.altitude_msl_m == pytest.approx(365.4)
+    assert not vehicle.gps_fix_valid()
+    await vehicle._dispatch_message(FakeTerrainReference("GPS_RAW_INT", component=200))
+    assert not vehicle.gps_fix_valid()
+    await vehicle._dispatch_message(FakeTerrainReference("GPS_RAW_INT"))
+    assert vehicle.gps_fix_valid()
+    await vehicle._dispatch_message(FakeTerrainReference("GPS_RAW_INT", fix=2))
+    assert not vehicle.gps_fix_valid()
+
+
+@pytest.mark.asyncio
+async def test_foreign_position_is_not_published():
+    vehicle, _, hub = make_vehicle()
+    message = FakeGlobalPositionInt()
+    message.get_srcSystem = lambda: 255
+    await vehicle._dispatch_message(message)
+    assert hub.samples == []
+
+
+@pytest.mark.asyncio
+async def test_periodic_home_poll_refreshes_request_only_gps_before_expiry(monkeypatch):
+    from types import SimpleNamespace
+    from app.vehicle import mavlink_vehicle
+
+    now = 100.0
+    monkeypatch.setattr(mavlink_vehicle, "time", SimpleNamespace(monotonic=lambda: now))
+    vehicle, connection, _ = make_vehicle()
+
+    # Model a link that sends GPS_RAW_INT only when explicitly requested.
+    for second in range(12):
+        now = 100.0 + second
+        await vehicle._dispatch_message(FakeHeartbeat("GUIDED", armed=True))
+        if second:
+            assert vehicle.gps_fix_valid()
+        connection.mav.command_long_calls.clear()
+        vehicle.request_home_position()
+        await vehicle._dispatch_message(FakeTerrainReference("HOME_POSITION"))
+        requests = [call for call in connection.mav.command_long_calls
+                    if call[2] == MAVLINK.MAV_CMD_REQUEST_MESSAGE]
+        assert len(requests) == 1
+        assert requests[0][4] == MAVLINK.MAVLINK_MSG_ID_GPS_RAW_INT
+        await vehicle._dispatch_message(FakeTerrainReference("GPS_RAW_INT"))
+        assert vehicle.gps_fix_valid()
+
+    # Requests themselves never renew the validity of a missing or invalid fix.
+    now += 3.1
+    await vehicle._dispatch_message(FakeHeartbeat("GUIDED", armed=True))
+    vehicle.request_home_position()
+    assert not vehicle.gps_fix_valid()
+    await vehicle._dispatch_message(FakeTerrainReference("GPS_RAW_INT", fix=2))
+    assert not vehicle.gps_fix_valid()
+    await vehicle._dispatch_message(FakeTerrainReference("GPS_RAW_INT"))
+    assert vehicle.gps_fix_valid()
