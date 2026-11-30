@@ -331,19 +331,19 @@ async def test_candidate_publisher_freezes_selected_camera_pose_and_execution():
     from app.vision.candidate_publisher import CandidatePublisher
     from test_candidate_publication import tracked, person
 
+    from app.vision.person_localization import PersonLocalizer
+    from app.vision.camera_geometry import load_camera_geometry
+
     class History:
         captures = []
 
-        def at_capture(self, ms):
+        def lookup_at_capture(self, ms, **kwargs):
             self.captures.append(ms)
             return AircraftPose(30.3 + len(self.captures) * .00001,
-                                -97.5, 21.0, 0, 0, 1.1)
+                                -97.5, 21.0, 0, 0, 1.1), None
 
-    class Localizer:
-        history = History()
-
-        def estimate(self, frame, box):
-            return None
+    localizer = PersonLocalizer(History(), replace(load_camera_geometry(),
+                                source_id='camera-one', horizontal_fov_rad=1.05))
 
     store = CandidateStore('s')
     ids = []
@@ -352,7 +352,7 @@ async def test_candidate_publisher_freezes_selected_camera_pose_and_execution():
         ids.append(ms)
         return 'exec-1'
 
-    pub = CandidatePublisher(store, localizer=Localizer(),
+    pub = CandidatePublisher(store, localizer=localizer,
                              execution_at_capture=active_execution)
     for i, ms in enumerate((0, 500, 1100), start=1):
         await pub.process(tracked(i, ms, (person(),)))
@@ -482,20 +482,18 @@ async def test_mismatched_camera_source_or_fov_does_not_create_revisitable_pose(
     from app.vehicle.pose_history import AircraftPose
     from app.vision.candidate_publisher import CandidatePublisher
     from test_candidate_publication import tracked, person
-    from types import SimpleNamespace
+    from app.vision.person_localization import PersonLocalizer
+    from app.vision.camera_geometry import load_camera_geometry
 
     class History:
-        def at_capture(self, ms):
-            return AircraftPose(30.0, -97.0, 20, 0, 0, .1)
+        def lookup_at_capture(self, ms, **kwargs):
+            return AircraftPose(30.0, -97.0, 20, 0, 0, .1), None
 
-    class Localizer:
-        history = History()
-        geometry = SimpleNamespace(source_id='expected', horizontal_fov_rad=1.05)
-        def estimate(self, frame, box):
-            return None
+    localizer = PersonLocalizer(History(), replace(load_camera_geometry(),
+                                source_id='expected', horizontal_fov_rad=1.05))
 
     store = CandidateStore('s')
-    pub = CandidatePublisher(store, localizer=Localizer(),
+    pub = CandidatePublisher(store, localizer=localizer,
                              execution_at_capture=lambda ms: 'exec-1')
     for i, ms in enumerate((0, 500, 1100), start=1):
         await pub.process(tracked(i, ms, (person(),), source='other-camera'))
@@ -503,3 +501,23 @@ async def test_mismatched_camera_source_or_fov_does_not_create_revisitable_pose(
     assert rec.capture_viewpoint is None
     assert rec.estimated_location is None
     assert not candidate_view(rec).revisit_available
+
+
+@pytest.mark.asyncio
+async def test_revisit_accepts_safe_below_home_viewpoint(monkeypatch):
+    import test_terrain_mission_flow
+    from test_camera_footprint import terrain
+    grid = terrain(lambda n,w: -min(max(n,0),30),size=240)
+    monkeypatch.setattr(test_terrain_mission_flow, 'terrain_grid', lambda: grid)
+    grid, hub, vehicle, service, _, execution = await create_running()
+    try:
+        store = CandidateStore('s')
+        service._candidate_store = store
+        record = candidate(store, execution.execution_id, grid, north=35, west=0, altitude=-10)
+        await service.revisit(execution.execution_id, record.candidate_id)
+        arrived = await run_to_arrival(hub, service, execution)
+        assert arrived.altitude_m == pytest.approx(-10)
+        assert execution.hold_reason == HoldReason.REVISIT_ARRIVAL
+        assert grid.height_geo(arrived.latitude_deg, arrived.longitude_deg) == pytest.approx(-30)
+    finally:
+        await service.shutdown()

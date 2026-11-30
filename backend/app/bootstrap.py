@@ -75,7 +75,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     vehicle = MavlinkVehicle(connection=connection, telemetry_hub=telemetry_hub,
                              pose_history=pose_history)
     camera_geometry = load_camera_geometry()
-    localizer = PersonLocalizer(pose_history, camera_geometry)
 
     camera_receiver = CameraReceiver(host=CAMERA_RECEIVER_HOST, port=CAMERA_RECEIVER_PORT)
     person_detector = YoloPersonTracker(
@@ -92,15 +91,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         detector_stale_after_s=VISION_DETECTOR_STALE_AFTER_S,
     )
 
-    candidate_store = CandidateStore(session_id=vision_runtime.session_id)
-    candidate_publisher = CandidatePublisher(
-        candidate_store, confirmation_s=VISION_CANDIDATE_CONFIRMATION_S,
-        grace_s=VISION_CANDIDATE_GRACE_S,
-        min_observations=VISION_CANDIDATE_MIN_OBSERVATIONS,
-        localizer=localizer,
-    )
-    candidate_worker = CandidatePublicationWorker(vision_runtime, candidate_publisher)
-
     terrain_readiness = TerrainReadiness(
         telemetry_hub, get_home=vehicle.get_home_position,
         get_vehicle_status=vehicle.get_status, request_home=vehicle.request_home_position,
@@ -112,6 +102,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         home_datum=SAR_TERRAIN_HOME_DATUM, max_age_s=MAX_TELEMETRY_AGE_S,
         rtl_limits=(SAR_RTL_MIN_HOME_ALTITUDE_M, SAR_RTL_MIN_CLEARANCE_M, SAR_RTL_TERRAIN_MARGIN_M),
     )
+    localizer = PersonLocalizer(
+        pose_history, camera_geometry, terrain_readiness.ready_grid,
+        debug=os.getenv("SAR_PERSON_LOCALIZATION_DEBUG") == "1",
+    )
+    candidate_store = CandidateStore(session_id=vision_runtime.session_id)
+    candidate_publisher = CandidatePublisher(
+        candidate_store, confirmation_s=VISION_CANDIDATE_CONFIRMATION_S,
+        grace_s=VISION_CANDIDATE_GRACE_S,
+        min_observations=VISION_CANDIDATE_MIN_OBSERVATIONS,
+        localizer=localizer,
+    )
+    candidate_worker = CandidatePublicationWorker(vision_runtime, candidate_publisher)
+
     mission_service = MissionService(
         telemetry_hub=telemetry_hub,
         mission_hub=mission_hub,
