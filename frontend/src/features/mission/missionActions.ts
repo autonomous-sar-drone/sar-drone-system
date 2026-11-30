@@ -22,7 +22,7 @@ const no = (reason: string): ActionState => ({ available: false, reason });
 export interface MissionActions {
   /** Activity-aware label. Falls back to the existing lifecycle label. */
   label: string;
-  /** Existing lifecycle detail line, unchanged. */
+  /** Activity-aware detail line. Falls back to the existing lifecycle detail. */
   detail: string;
   pause: ActionState;
   resumeSearch: ActionState;
@@ -56,9 +56,12 @@ export function activityLabel(
     case 'MANUAL_CONTROL':
       return 'Manual control active';
     case 'HOLDING':
-      // Same activity, two very different situations for the operator: a plain hold
-      // can rejoin the route, a viewpoint hold is the end of a revisit.
-      return holdReason === 'REVISIT_ARRIVAL' ? 'Holding at viewpoint' : 'Holding position';
+      // Same activity, three very different places for the operator: a plain hold
+      // can rejoin the route, a viewpoint hold is the end of a revisit, and a
+      // canceled revisit leaves the aircraft part-way to a detection, at neither.
+      if (holdReason === 'REVISIT_ARRIVAL') return 'Holding at viewpoint';
+      if (holdReason === 'REVISIT_CANCELED') return 'Holding, revisit canceled';
+      return 'Holding position';
     case 'PREPARING_REJOIN':
       return 'Preparing to rejoin search';
     case 'REJOINING':
@@ -91,9 +94,16 @@ export function activityDetail(
     case 'MANUAL_CONTROL':
       return 'You are flying. Give controls back to hold position.';
     case 'HOLDING':
-      return holdReason === 'REVISIT_ARRIVAL'
-        ? 'At the stored viewpoint. Resume to carry on from the next waypoint.'
-        : null;
+      // A canceled revisit leaves the aircraft part-way to a sighting, so it is at
+      // neither the viewpoint nor the route and "Holding position" would place it
+      // somewhere it is not.
+      if (holdReason === 'REVISIT_ARRIVAL') {
+        return 'At the stored viewpoint. Resume to carry on from the next waypoint.';
+      }
+      if (holdReason === 'REVISIT_CANCELED') {
+        return 'Holding part-way to the sighting. Resume to carry on from the next waypoint.';
+      }
+      return null;
     case 'PREPARING_REJOIN':
       return 'Lining up to rejoin the search route.';
     case 'REJOINING':

@@ -17,6 +17,7 @@ import {
   type FlightKey,
   type ManualAxes,
 } from './manualIntent';
+import { manualFeedbackCopy, type ManualFeedbackCopy } from './manualFeedback';
 
 /** Just enough of the client for the hook, so tests can pass a fake. */
 export interface ManualChannel {
@@ -42,6 +43,12 @@ export interface ManualFlightState {
    * because a dead control channel that looks alive is the dangerous case here.
    */
   unavailableReason: string | null;
+  /**
+   * The backend's latched safety condition, already turned into operator copy, or
+   * null when nothing applies. Separate from unavailableReason: this is the
+   * aircraft refusing a movement, not the channel failing.
+   */
+  feedback: ManualFeedbackCopy | null;
   /** Escape. Drops intent without handing control back. */
   clearIntent: () => void;
 }
@@ -77,6 +84,7 @@ export function useManualFlightInput(
   const [channel, setChannel] = useState<ManualChannelState>('closed');
   const [ready, setReady] = useState<ManualReady | null>(null);
   const [held, setHeld] = useState<FlightKey[]>([]);
+  const [feedbackCode, setFeedbackCode] = useState<string | null>(null);
 
   const clientRef = useRef<ManualChannel | null>(null);
   const heldRef = useRef<FlightKey[]>([]);
@@ -128,6 +136,7 @@ export function useManualFlightInput(
           setHeld([]);
         }
       },
+      onFeedback: setFeedbackCode,
     };
     const client = createChannel(url, handlers);
     clientRef.current = client;
@@ -142,6 +151,7 @@ export function useManualFlightInput(
       setHeld([]);
       setChannel('closed');
       setReady(null);
+      setFeedbackCode(null);
     };
   }, [wantsChannel, url, createChannel]);
 
@@ -217,6 +227,12 @@ export function useManualFlightInput(
   const unavailableReason = useMemo(() => {
     if (!wantsChannel) return null;
     if (!backendReady) return 'Waiting for the aircraft to accept manual input.';
+    // The backend closes with 4403 when it will not grant authority at all, which
+    // is a different thing from a connection that has not come up yet. Saying
+    // "not connected" there would send the operator after a network problem.
+    if (channelState === 'revoked') {
+      return 'Manual input unavailable. The aircraft refused manual control. Give the controls back and take them again.';
+    }
     if (channelState !== 'ready') {
       return 'Manual input unavailable. The control channel is not connected.';
     }
@@ -228,5 +244,12 @@ export function useManualFlightInput(
 
   const axes = useMemo(() => (capturing ? axesFor(held) : NEUTRAL_AXES), [capturing, held]);
 
-  return { capturing, axes, held, channel: channelState, unavailableReason, clearIntent };
+  // Only meaningful while this execution holds the channel. Derived rather than
+  // stored so it cannot outlive the epoch it describes.
+  const feedback = useMemo(
+    () => (wantsChannel && feedbackCode !== null ? manualFeedbackCopy(feedbackCode) : null),
+    [wantsChannel, feedbackCode],
+  );
+
+  return { capturing, axes, held, channel: channelState, unavailableReason, feedback, clearIntent };
 }

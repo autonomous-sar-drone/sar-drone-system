@@ -75,6 +75,14 @@ class FakeChannel {
     this.handlers.onState('closed', null);
   }
 
+  revoke(): void {
+    this.handlers.onState('revoked', null);
+  }
+
+  feedback(code: string | null): void {
+    this.handlers.onFeedback?.(code);
+  }
+
   last(): ManualAxes | undefined {
     return this.sent.at(-1);
   }
@@ -90,6 +98,8 @@ function Harness({ data }: { data: MissionUpdateData | null }) {
       <output data-testid="axes">{JSON.stringify(manual.axes)}</output>
       <output data-testid="held">{manual.held.join(',')}</output>
       <output data-testid="reason">{manual.unavailableReason ?? ''}</output>
+      <output data-testid="feedback">{manual.feedback?.message ?? ''}</output>
+      <output data-testid="severity">{manual.feedback?.severity ?? ''}</output>
       <input aria-label="notes" />
     </div>
   );
@@ -104,6 +114,8 @@ const capturing = () => screen.getByTestId('capturing').textContent === 'true';
 const axes = () => JSON.parse(screen.getByTestId('axes').textContent ?? '{}') as ManualAxes;
 const held = () => screen.getByTestId('held').textContent;
 const reason = () => screen.getByTestId('reason').textContent;
+const feedback = () => screen.getByTestId('feedback').textContent;
+const severity = () => screen.getByTestId('severity').textContent;
 
 const press = (code: string, init: KeyboardEventInit = {}) =>
   act(() => void fireEvent.keyDown(window, { code, ...init }));
@@ -398,5 +410,89 @@ describe('across a reconnect', () => {
 
     expect(capturing()).toBe(true);
     expect(channel().last()?.forward).toBe(1);
+  });
+});
+
+describe('safety feedback from the backend', () => {
+  it('turns a latched code into operator copy', () => {
+    const { channel } = setup();
+    act(() => channel().becomeReady());
+    act(() => channel().feedback('TERRAIN_FLOOR'));
+    expect(feedback()).toMatch(/lowest allowed height/i);
+    expect(severity()).toBe('blocked');
+  });
+
+  it('clears when the backend clears it', () => {
+    const { channel } = setup();
+    act(() => channel().becomeReady());
+    act(() => channel().feedback('TERRAIN_CEILING'));
+    act(() => channel().feedback(null));
+    expect(feedback()).toBe('');
+  });
+
+  it('keeps capturing keys through an advisory', () => {
+    // RELEASE_REQUIRED is accepted by the backend; the operator just has to let
+    // go. Stopping capture would make the release itself unobservable.
+    const { channel } = setup();
+    act(() => channel().becomeReady());
+    act(() => channel().feedback('RELEASE_REQUIRED'));
+    expect(severity()).toBe('advisory');
+    expect(capturing()).toBe(true);
+  });
+
+  it('shows an unrecognized code rather than nothing', () => {
+    const { channel } = setup();
+    act(() => channel().becomeReady());
+    act(() => channel().feedback('SOME_FUTURE_LIMIT'));
+    expect(feedback()).not.toBe('');
+    expect(severity()).toBe('blocked');
+  });
+
+  it('drops the warning once the backend stops reporting manual control', () => {
+    // The warning described one takeover's aircraft and inputs. Carrying it into a
+    // hold would show a limit that is no longer being enforced.
+    const { view, channel } = setup();
+    act(() => channel().becomeReady());
+    act(() => channel().feedback('TERRAIN_FLOOR'));
+    expect(feedback()).not.toBe('');
+
+    view.rerender(<Harness data={mission('PAUSED', 'HOLDING')} />);
+    expect(feedback()).toBe('');
+  });
+
+  it('ignores a warning that arrives after the takeover has already ended', () => {
+    // Teardown is not instant: the socket can deliver one more frame between the
+    // mission update and the cleanup. Latching it then would show a limit for an
+    // aircraft that is no longer under manual control.
+    const { view, channel } = setup();
+    act(() => channel().becomeReady());
+    const stale = channel();
+
+    view.rerender(<Harness data={mission('PAUSED', 'HOLDING')} />);
+    act(() => stale.feedback('TERRAIN_FLOOR'));
+
+    expect(feedback()).toBe('');
+    expect(severity()).toBe('');
+  });
+});
+
+describe('when the backend refuses authority', () => {
+  it('says the aircraft refused rather than blaming the connection', () => {
+    const { channel } = setup();
+    act(() => channel().becomeReady());
+    act(() => channel().revoke());
+    expect(reason()).toMatch(/refused manual control/i);
+    expect(reason()).not.toMatch(/not connected/i);
+  });
+
+  it('stops capturing keys', () => {
+    const { channel } = setup();
+    act(() => channel().becomeReady());
+    press('KeyW');
+    expect(capturing()).toBe(true);
+
+    act(() => channel().revoke());
+    expect(capturing()).toBe(false);
+    expect(held()).toBe('');
   });
 });

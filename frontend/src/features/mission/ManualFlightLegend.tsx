@@ -1,4 +1,5 @@
 import { MANUAL_LIMITS, type FlightKey, type ManualAxes } from './manualIntent';
+import type { ManualFeedbackCopy } from './manualFeedback';
 
 /**
  * Compact in-context key legend, shown only while the aircraft is under manual
@@ -56,10 +57,24 @@ interface Props {
   capturing: boolean;
   /** Null while manual input is working. */
   unavailableReason: string | null;
+  /** The backend's latched safety condition, if any. */
+  feedback?: ManualFeedbackCopy | null;
 }
 
-export function ManualFlightLegend({ held, capturing, unavailableReason }: Props) {
+export function ManualFlightLegend({
+  held, capturing, unavailableReason, feedback = null,
+}: Props) {
   const active = new Set(capturing ? held : []);
+  // A dead channel outranks a limit warning: if nothing is getting through, the
+  // limit the backend last reported is no longer the operator's problem.
+  const warning = unavailableReason === null && feedback !== null ? feedback : null;
+  const warningText = warning === null
+    ? null
+    : warning.action === null
+      ? warning.message
+      : `${warning.message} ${warning.action}`;
+  const spoken = unavailableReason ?? warningText ?? (capturing ? 'Manual input active.' : '');
+
   return (
     <div className="manual-legend" aria-label="Manual flight keys">
       <div className="manual-legend__keys">
@@ -77,14 +92,20 @@ export function ManualFlightLegend({ held, capturing, unavailableReason }: Props
           </div>
         ))}
       </div>
+      {warning !== null && (
+        <p className={`manual-legend__warning is-${warning.severity}`}>{warningText}</p>
+      )}
       <p className="manual-legend__note">
+        {/* The backend's limits are above the GROUND, not above takeoff: terrain-aware
+            navigation means those differ wherever the ground is not flat. */}
         {unavailableReason ??
-          `Escape clears input without giving control back. Height is held between ${MANUAL_LIMITS.minAltitudeM} and ${MANUAL_LIMITS.maxAltitudeM} m above takeoff.`}
+          `Escape clears input without giving control back. Height is held between ${MANUAL_LIMITS.minAltitudeM} and ${MANUAL_LIMITS.maxAltitudeM} m above the ground.`}
       </p>
-      {/* Spoken only when it changes, so a dropped channel is announced rather than
-          left for the operator to notice from a motionless aircraft. */}
+      {/* Spoken only when it changes, so a dropped channel or a refused movement is
+          announced rather than left for the operator to notice from a motionless
+          aircraft. */}
       <p className="sr-only" role="status">
-        {unavailableReason ?? (capturing ? 'Manual input active.' : '')}
+        {spoken}
       </p>
     </div>
   );

@@ -178,3 +178,30 @@ describe('isTextEntryContext', () => {
     expect(isTextEntryContext(null)).toBe(false);
   });
 });
+
+describe('MANUAL_LIMITS', () => {
+  it('matches the backend envelope exactly', () => {
+    // These are shown to the operator as the limits the aircraft will obey, so a
+    // drift from the backend is a lie in the UI rather than a cosmetic mismatch.
+    // Source of truth: ManualSafetyLimits in
+    // backend/app/mission/manual_input_safety.py, instantiated with its defaults
+    // in MissionService (self._manual_limits = ManualSafetyLimits()).
+    //
+    // maxAltitudeM read 40 here while the backend allowed 100, which is how this
+    // test came to exist. Pin the values rather than deriving them, so changing
+    // one without checking the backend fails.
+    expect(MANUAL_LIMITS).toEqual({
+      horizontalMps: 2.0, // horizontal_mps
+      verticalMps: 0.75, // vertical_mps
+      yawDegPerSec: 20, // yaw_deg_s
+      minAltitudeM: 5, // min_agl_m
+      maxAltitudeM: 100, // max_agl_m
+    });
+  });
+
+  it('caps horizontal speed at the envelope on a diagonal too', () => {
+    // The backend normalizes, so a diagonal must not read as faster on screen
+    // than the aircraft will actually fly.
+    expect(horizontalSpeedMps(axesFor(['W', 'D']))).toBe(MANUAL_LIMITS.horizontalMps);
+  });
+});

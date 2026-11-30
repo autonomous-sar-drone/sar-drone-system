@@ -255,3 +255,87 @@ describe('a backend without the Phase 2 fields', () => {
     expect(a.takeControls.available).toBe(false);
   });
 });
+
+describe('activityDetail', () => {
+  it('tells the operator they are flying, not holding', () => {
+    // The lifecycle copy for PAUSED says "Holding position. Resume to carry on
+    // from the next waypoint." Showing that during manual flight tells the
+    // operator the aircraft is holding while they are the ones flying it.
+    const detail = activityDetail('PAUSED', 'MANUAL_CONTROL', null);
+    expect(detail).not.toBeNull();
+    expect(detail).toMatch(/you are flying/i);
+    expect(detail).not.toMatch(/holding position/i);
+  });
+
+  it('distinguishes the holds that are not a plain pause', () => {
+    // A viewpoint hold ended a revisit, a canceled one stopped part-way to the
+    // sighting, and the operator needs to know which of the two they are in.
+    expect(activityDetail('PAUSED', 'HOLDING', 'REVISIT_ARRIVAL')).toMatch(/viewpoint/i);
+    expect(activityDetail('PAUSED', 'HOLDING', 'REVISIT_CANCELED')).toMatch(/part-way/i);
+    expect(activityDetail('PAUSED', 'HOLDING', 'REVISIT_CANCELED')).not.toMatch(/viewpoint/i);
+  });
+
+  it('falls back for a hold after releasing the controls', () => {
+    // The aircraft really is holding where it was left, so the lifecycle copy is
+    // accurate and there is nothing to replace.
+    expect(activityDetail('PAUSED', 'HOLDING', 'MANUAL_RELEASE')).toBeNull();
+  });
+
+  it('falls back to the lifecycle copy for an operator pause', () => {
+    // A plain pause is exactly what the existing sentence describes, so there is
+    // nothing to replace.
+    expect(activityDetail('PAUSED', 'HOLDING', 'OPERATOR_PAUSE')).toBeNull();
+  });
+
+  it('names the rejoin stages rather than calling them a hold', () => {
+    for (const activity of ['PREPARING_REJOIN', 'REJOINING'] as const) {
+      const detail = activityDetail('PAUSED', activity, null);
+      expect(detail, activity).toMatch(/rejoin|route/i);
+      expect(detail, activity).not.toMatch(/holding/i);
+    }
+  });
+
+  it('says where the aircraft is going during a revisit', () => {
+    const detail = activityDetail('PAUSED', 'REVISITING', null);
+    expect(detail).toMatch(/viewpoint/i);
+    expect(detail).not.toMatch(/holding/i);
+  });
+
+  it('leaves every other lifecycle state alone', () => {
+    for (const state of ['IDLE', 'PLANNING', 'PREFLIGHT_CHECK', 'RUNNING', 'RETURNING_HOME', 'INTERRUPTED', 'COMPLETED'] as const) {
+      expect(activityDetail(state, 'SEARCHING', null), state).toBeNull();
+    }
+  });
+
+  it('keeps the lifecycle copy for a Phase 1 backend', () => {
+    // No flightActivity means the backend predates Phase 2, so there is no
+    // activity to describe and the existing sentence is still correct.
+    expect(activityDetail('PAUSED', null, null)).toBeNull();
+    expect(missionActions(mission('PAUSED')).detail).toBe(
+      'Holding position. Resume to carry on from the next waypoint.',
+    );
+  });
+
+  it('is what missionActions reports', () => {
+    const manual = missionActions(mission('PAUSED', 'MANUAL_CONTROL'));
+    expect(manual.detail).toMatch(/you are flying/i);
+    expect(missionActions(hold('REVISIT_CANCELED')).detail).toMatch(/part-way/i);
+  });
+});
+
+describe('a canceled revisit', () => {
+  it('is labelled as neither the route nor the viewpoint', () => {
+    // The aircraft stopped on the way to a detection, so "Holding position" would
+    // suggest it is somewhere it is not.
+    expect(activityLabel('PAUSED', 'HOLDING', 'REVISIT_CANCELED', null))
+      .toBe('Holding, revisit canceled');
+  });
+
+  it('can rejoin the search like any other hold', () => {
+    expect(missionActions(hold('REVISIT_CANCELED')).resumeSearch.available).toBe(true);
+  });
+
+  it('offers the controls back', () => {
+    expect(missionActions(hold('REVISIT_CANCELED')).takeControls.available).toBe(true);
+  });
+});

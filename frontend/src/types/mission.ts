@@ -79,12 +79,17 @@ export const FLIGHT_ACTIVITIES: readonly FlightActivity[] = [
 ] as const;
 
 /** PHASE 2. Why the aircraft is holding, when it is. Null when it is not holding. */
-export type HoldReason = 'OPERATOR_PAUSE' | 'MANUAL_RELEASE' | 'REVISIT_ARRIVAL';
+export type HoldReason =
+  | 'OPERATOR_PAUSE'
+  | 'MANUAL_RELEASE'
+  | 'REVISIT_ARRIVAL'
+  | 'REVISIT_CANCELED';
 
 export const HOLD_REASONS: readonly HoldReason[] = [
   'OPERATOR_PAUSE',
   'MANUAL_RELEASE',
   'REVISIT_ARRIVAL',
+  'REVISIT_CANCELED',
 ] as const;
 
 /** Body of every /api/missions/* response. */

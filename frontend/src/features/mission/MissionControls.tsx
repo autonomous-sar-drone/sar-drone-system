@@ -305,6 +305,7 @@ export function MissionControls({
           axes={manual.axes}
           capturing={manual.capturing}
           unavailableReason={manual.unavailableReason}
+          feedback={manual.feedback}
         />
       )}
       {error && (

@@ -54,7 +54,7 @@ export const MANUAL_LIMITS = {
   verticalMps: 0.75,
   yawDegPerSec: 20,
   minAltitudeM: 5,
-  maxAltitudeM: 40,
+  maxAltitudeM: 100,
 } as const;
 
 /**

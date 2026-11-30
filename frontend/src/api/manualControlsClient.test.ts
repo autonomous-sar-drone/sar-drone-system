@@ -44,9 +44,15 @@ class FakeSocket {
     this.onmessage?.({ data: JSON.stringify(message) } as MessageEvent);
   }
 
-  drop(): void {
+  /** A transport-level close, the kind a reconnect is meant to recover from. */
+  drop(code = 1006): void {
     this.readyState = 3;
-    this.onclose?.();
+    this.onclose?.({ code } as CloseEvent);
+  }
+
+  /** The backend refusing or withdrawing authority. */
+  dropRevoked(): void {
+    this.drop(4403);
   }
 
   frames(): Array<Record<string, unknown>> {
@@ -66,11 +72,17 @@ const readyMessage = (extra: Record<string, unknown> = {}) => ({
   },
 });
 
+const feedbackMessage = (code: string, active: boolean) => ({
+  type: 'manual_feedback',
+  data: { code, active },
+});
+
 interface Harness {
   client: ManualControlClient;
   states: ManualChannelState[];
   readies: Array<ManualReady | null>;
   acks: Array<{ sequence: number; accepted: boolean }>;
+  feedback: Array<string | null>;
   socket: () => FakeSocket;
 }
 
@@ -78,6 +90,7 @@ function harness(): Harness {
   const states: ManualChannelState[] = [];
   const readies: Array<ManualReady | null> = [];
   const acks: Array<{ sequence: number; accepted: boolean }> = [];
+  const feedback: Array<string | null> = [];
   const client = new ManualControlClient(
     'ws://test/ws/manual-control',
     {
@@ -86,6 +99,7 @@ function harness(): Harness {
         readies.push(ready);
       },
       onAck: (ack) => acks.push(ack),
+      onFeedback: (code) => feedback.push(code),
     },
     {
       WebSocketImpl: FakeSocket as unknown as typeof WebSocket,
@@ -93,7 +107,7 @@ function harness(): Harness {
       initialRetryMs: 10,
     },
   );
-  return { client, states, readies, acks, socket: () => FakeSocket.last as FakeSocket };
+  return { client, states, readies, acks, feedback, socket: () => FakeSocket.last as FakeSocket };
 }
 
 beforeEach(() => {
@@ -348,5 +362,135 @@ describe('acks and teardown', () => {
     h.client.start();
     expect(h.client.send(NEUTRAL_AXES)).toBe(false);
     expect(FakeSocket.last?.sent ?? []).toHaveLength(0);
+  });
+});
+
+describe('manual_feedback', () => {
+  it('reads a latched safety code', () => {
+    expect(parseManualMessage(JSON.stringify(feedbackMessage('TERRAIN_FLOOR', true)))).toEqual({
+      kind: 'feedback',
+      feedback: { code: 'TERRAIN_FLOOR', active: true },
+    });
+  });
+
+  it('reads the clear for a code', () => {
+    expect(parseManualMessage(JSON.stringify(feedbackMessage('TERRAIN_FLOOR', false)))).toEqual({
+      kind: 'feedback',
+      feedback: { code: 'TERRAIN_FLOOR', active: false },
+    });
+  });
+
+  it('treats a missing active flag as active, because dropping a warning is the unsafe guess', () => {
+    const result = parseManualMessage(JSON.stringify({ type: 'manual_feedback', data: { code: 'TERRAIN_CEILING' } }));
+    expect(result).toEqual({ kind: 'feedback', feedback: { code: 'TERRAIN_CEILING', active: true } });
+  });
+
+  it('rejects a frame with no code rather than latching an empty warning', () => {
+    expect(parseManualMessage(JSON.stringify({ type: 'manual_feedback', data: { active: true } })).kind)
+      .toBe('invalid');
+    expect(parseManualMessage(JSON.stringify({ type: 'manual_feedback', data: { code: '', active: true } })).kind)
+      .toBe('invalid');
+  });
+
+  it('keeps an unrecognized code as-is so a newer backend still reaches the operator', () => {
+    const result = parseManualMessage(JSON.stringify(feedbackMessage('SOME_NEW_LIMIT', true)));
+    expect(result).toEqual({ kind: 'feedback', feedback: { code: 'SOME_NEW_LIMIT', active: true } });
+  });
+
+  it('latches the code and reports it once', () => {
+    const h = harness();
+    h.client.start();
+    h.socket().open();
+    h.socket().deliver(readyMessage());
+    h.socket().deliver(feedbackMessage('TERRAIN_FLOOR', true));
+    h.socket().deliver(feedbackMessage('TERRAIN_FLOOR', true));
+    expect(h.client.currentFeedback()).toBe('TERRAIN_FLOOR');
+    expect(h.feedback).toEqual(['TERRAIN_FLOOR']);
+  });
+
+  it('clears on the matching code', () => {
+    const h = harness();
+    h.client.start();
+    h.socket().open();
+    h.socket().deliver(readyMessage());
+    h.socket().deliver(feedbackMessage('TERRAIN_FLOOR', true));
+    h.socket().deliver(feedbackMessage('TERRAIN_FLOOR', false));
+    expect(h.client.currentFeedback()).toBeNull();
+    expect(h.feedback).toEqual(['TERRAIN_FLOOR', null]);
+  });
+
+  it('ignores a clear for a code that is not the current one', () => {
+    const h = harness();
+    h.client.start();
+    h.socket().open();
+    h.socket().deliver(readyMessage());
+    h.socket().deliver(feedbackMessage('TERRAIN_FLOOR', true));
+    // The backend sends clear-then-set as two frames. An out-of-order clear for the
+    // old condition must not wipe the new one.
+    h.socket().deliver(feedbackMessage('TERRAIN_CEILING', true));
+    h.socket().deliver(feedbackMessage('TERRAIN_FLOOR', false));
+    expect(h.client.currentFeedback()).toBe('TERRAIN_CEILING');
+  });
+
+  it('drops the warning when the channel drops, so it cannot outlive its epoch', () => {
+    const h = harness();
+    h.client.start();
+    h.socket().open();
+    h.socket().deliver(readyMessage());
+    h.socket().deliver(feedbackMessage('TERRAIN_FLOOR', true));
+    h.socket().drop();
+    expect(h.client.currentFeedback()).toBeNull();
+    expect(h.feedback).toEqual(['TERRAIN_FLOOR', null]);
+  });
+
+  it('drops the warning on stop', () => {
+    const h = harness();
+    h.client.start();
+    h.socket().open();
+    h.socket().deliver(readyMessage());
+    h.socket().deliver(feedbackMessage('VEHICLE_UNAVAILABLE', true));
+    h.client.stop();
+    expect(h.client.currentFeedback()).toBeNull();
+  });
+});
+
+describe('revoked authority', () => {
+  it('reports revoked on a 4403 close rather than looking like a dropped connection', () => {
+    const h = harness();
+    h.client.start();
+    h.socket().open();
+    h.socket().deliver(readyMessage());
+    h.socket().dropRevoked();
+    expect(h.states.at(-1)).toBe('revoked');
+  });
+
+  it('does not reconnect after the backend refuses authority', () => {
+    const h = harness();
+    h.client.start();
+    h.socket().open();
+    h.socket().dropRevoked();
+    const instances = FakeSocket.instances;
+    vi.advanceTimersByTime(10_000);
+    expect(FakeSocket.instances).toBe(instances);
+  });
+
+  it('still reconnects after an ordinary transport close', () => {
+    const h = harness();
+    h.client.start();
+    h.socket().open();
+    h.socket().drop();
+    const instances = FakeSocket.instances;
+    vi.advanceTimersByTime(10_000);
+    expect(FakeSocket.instances).toBeGreaterThan(instances);
+    expect(h.states).not.toContain('revoked');
+  });
+
+  it('refuses to send once authority is revoked', () => {
+    const h = harness();
+    h.client.start();
+    h.socket().open();
+    h.socket().deliver(readyMessage());
+    h.socket().dropRevoked();
+    expect(h.client.send(axesFor(['W']))).toBe(false);
   });
 });

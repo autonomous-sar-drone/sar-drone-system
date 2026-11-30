@@ -17,8 +17,20 @@ import { NEUTRAL_AXES, axesEqual } from '../features/mission/manualIntent';
  * connecting / open  -> transport only, not yet cleared to send
  * ready              -> backend sent manual_ready; input is accepted
  * closed             -> no transport; any previous epoch is dead
+ * revoked            -> backend refused or withdrew authority; do not reconnect
  */
-export type ManualChannelState = 'connecting' | 'open' | 'ready' | 'closed';
+export type ManualChannelState = 'connecting' | 'open' | 'ready' | 'closed' | 'revoked';
+
+/**
+ * Close codes the backend uses on /ws/manual-control.
+ *
+ * 4403 is the one that matters: the backend sends it when it will not grant
+ * authority (no execution in PAUSED/MANUAL_CONTROL, no terrain grid, the vehicle
+ * is not in BRAKE or GUIDED) or when it has taken authority away mid-flight.
+ * Reconnecting into that is pointless, so retrying would just hammer a backend
+ * that has already said no and hide the reason from the operator.
+ */
+const CLOSE_REVOKED = 4403;
 
 /** The backend's clearance to send, and the timings it wants us to respect. */
 export interface ManualReady {
@@ -37,9 +49,21 @@ export interface ManualAck {
   accepted: boolean;
 }
 
+/**
+ * A latched safety condition from the backend's input gate. Codes are listed in
+ * features/mission/manualFeedback.ts, which owns the operator wording.
+ */
+export interface ManualFeedback {
+  code: string;
+  /** True when the condition starts, false when the backend clears it. */
+  active: boolean;
+}
+
 export interface ManualControlHandlers {
   onState: (state: ManualChannelState, ready: ManualReady | null) => void;
   onAck?: (ack: ManualAck) => void;
+  /** Called with the currently latched code, or null once nothing applies. */
+  onFeedback?: (code: string | null) => void;
 }
 
 export interface ManualControlOptions {
@@ -60,6 +84,7 @@ const FALLBACK_SEND_INTERVAL_MS = 100;
 export type ManualParseResult =
   | { kind: 'ready'; ready: ManualReady }
   | { kind: 'ack'; ack: ManualAck }
+  | { kind: 'feedback'; feedback: ManualFeedback }
   | { kind: 'unknown'; type: string }
   | { kind: 'invalid'; reason: string };
 
@@ -110,6 +135,21 @@ export function parseManualMessage(raw: string): ManualParseResult {
     };
   }
 
+  if (json.type === 'manual_feedback') {
+    // The code is kept as a plain string rather than narrowed to this build's
+    // union, so a newer backend's code still reaches the operator.
+    if (data === null || typeof data.code !== 'string' || data.code === '') {
+      return { kind: 'invalid', reason: 'manual_feedback.code is missing' };
+    }
+    // An absent "active" is the dangerous direction to guess. Treating it as
+    // false would silently drop a warning, so anything but an explicit false
+    // counts as active.
+    return {
+      kind: 'feedback',
+      feedback: { code: data.code, active: data.active !== false },
+    };
+  }
+
   return { kind: 'unknown', type: json.type };
 }
 
@@ -122,6 +162,7 @@ export class ManualControlClient {
   private ready: ManualReady | null = null;
   private sequence = 0;
   private axes: ManualAxes = NEUTRAL_AXES;
+  private feedback: string | null = null;
   private readonly initialRetryMs: number;
   private readonly maxRetryMs: number;
   private readonly WebSocketImpl: typeof WebSocket;
@@ -167,6 +208,11 @@ export class ManualControlClient {
   /** Current clearance, or null when input must not be sent. */
   currentReady(): ManualReady | null {
     return this.ready;
+  }
+
+  /** The latched safety code, or null when nothing applies. */
+  currentFeedback(): string | null {
+    return this.feedback;
   }
 
   /**
@@ -239,18 +285,49 @@ export class ManualControlClient {
         this.startRepeating(result.ready.sendIntervalMs);
       } else if (result.kind === 'ack') {
         this.handlers.onAck?.(result.ack);
+      } else if (result.kind === 'feedback') {
+        this.applyFeedback(result.feedback);
       } else if (result.kind === 'invalid') {
         console.warn(`[manual-control] dropped malformed message: ${result.reason}`);
       }
     };
 
-    socket.onclose = () => {
+    socket.onclose = (event?: CloseEvent) => {
       if (this.socket !== socket) return;
       this.socket = null;
       this.clearReady();
+      // A real socket always supplies a CloseEvent, but throwing in onclose would
+      // strand the client with no socket and no reconnect scheduled, so an absent
+      // code is read as an ordinary close and retried.
+      if (event?.code === CLOSE_REVOKED) {
+        // The backend has refused authority. Stop, so the hook can report it
+        // instead of looking like a flapping connection, and so a later genuine
+        // takeover starts a fresh client rather than inheriting this one.
+        this.stopped = true;
+        this.handlers.onState('revoked', null);
+        return;
+      }
       this.handlers.onState('closed', null);
       this.scheduleReconnect();
     };
+  }
+
+  /**
+   * Latch or clear one safety code.
+   *
+   * A clear only clears the code it names. The backend sends the clear for the
+   * previous condition and the set for the new one as two frames, so matching on
+   * the code stops an out-of-order pair from wiping a warning that still applies.
+   */
+  private applyFeedback(feedback: ManualFeedback): void {
+    const next = feedback.active
+      ? feedback.code
+      : this.feedback === feedback.code
+        ? null
+        : this.feedback;
+    if (next === this.feedback) return;
+    this.feedback = next;
+    this.handlers.onFeedback?.(next);
   }
 
   /** Repeat unchanged state so the backend watchdog does not neutralize mid-manoeuvre. */
@@ -271,6 +348,13 @@ export class ManualControlClient {
     this.ready = null;
     this.sequence = 0;
     this.axes = NEUTRAL_AXES;
+    // A warning describes one epoch's aircraft and inputs. Carrying "at the
+    // lowest allowed height" across a drop into the next takeover would show the
+    // operator a limit that is no longer being enforced.
+    if (this.feedback !== null) {
+      this.feedback = null;
+      this.handlers.onFeedback?.(null);
+    }
   }
 
   private scheduleReconnect(): void {
