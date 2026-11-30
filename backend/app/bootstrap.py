@@ -63,6 +63,7 @@ from app.vision.person_localization import PersonLocalizer
 from app.vision.camera_footprint import log_live_footprints
 from app.coverage.store import CoverageStore
 from app.coverage.worker import CoverageWorker
+from app.coverage.publication import CoveragePublication
 
 
 @asynccontextmanager
@@ -162,6 +163,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         debug=os.getenv("SAR_FOOTPRINT_DEBUG") == "1",
     )
     app.state.coverage_store = coverage_store
+    app.state.coverage_worker = coverage_worker
+    coverage_publication = CoveragePublication(
+        coverage_store, mission_service,
+        observation_ready=lambda: vision_runtime.camera_ready() and terrain_readiness.ready_grid() is not None,
+    )
+    app.state.coverage_publication = coverage_publication
     footprint_debug_task = None
     try:
         # one MAVLink reader handles aircraft messages and forwards position samples
@@ -173,6 +180,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await vision_runtime.start()
         camera_watchdog.start()
         coverage_worker.start()
+        coverage_publication.start()
         if os.getenv("SAR_FOOTPRINT_DEBUG") == "1":
             footprint_debug_task = asyncio.create_task(log_live_footprints(
                 camera_receiver, pose_history, camera_geometry,
@@ -180,6 +188,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             ))
         yield
     finally:
+        await coverage_publication.stop()
         await coverage_worker.stop()
         if footprint_debug_task is not None:
             footprint_debug_task.cancel()

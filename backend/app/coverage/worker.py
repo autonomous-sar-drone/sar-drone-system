@@ -29,6 +29,7 @@ class CoverageWorker:
         self.ready_grid = ready_grid
         self.camera_ready = camera_ready
         self.debug = debug
+        self._plan_lock = asyncio.Lock()
         self._selected = None
         self._pending = None
         self._last_frame = None
@@ -46,25 +47,36 @@ class CoverageWorker:
             LOG.info('Coverage observation rejected: %s', reason)
         self._last_rejection = category
 
+    async def prepare_plan(self):
+        # REST readers and the observation worker share a single plan preparation.
+        async with self._plan_lock:
+            store = self.store
+            if store.frame is None:
+                home = self.valid_home()
+                if home is not None:
+                    store.anchor(home.latitude_deg, home.longitude_deg)
+            while True:
+                plan = self.mission.proposed_plan
+                if plan is not self._selected:
+                    store.select(None)
+                    self._pending = None
+                    self._selected = None
+                if store.frame is None:
+                    return None
+                if plan is not None and store.plan is None:
+                    prepared = await asyncio.to_thread(build_plan, store.frame, plan)
+                    if self.mission.proposed_plan is not plan:
+                        continue
+                    store.select(prepared)
+                    self._selected = plan
+                return plan
+
     async def tick(self):
         store = self.store
-        if store.frame is None:
-            home = self.valid_home()
-            if home is not None:
-                store.anchor(home.latitude_deg, home.longitude_deg)
-        plan = self.mission.proposed_plan
-        if plan is not self._selected:
-            store.select(None)
-            self._pending = None
-            self._selected = None
-        if store.frame is None:
+        plan = await self.prepare_plan()
+        if plan is None or self.mission.proposed_plan is not plan:
+            store.accumulating = False
             return
-        if plan is not None and store.plan is None:
-            prepared = await asyncio.to_thread(build_plan, store.frame, plan)
-            if self.mission.proposed_plan is not plan:
-                return
-            store.select(prepared)
-            self._selected = plan
         window = self.mission.coverage_window()
         grid = self.ready_grid()
         if (window is None or store.plan is None or window[1] != store.plan.plan_id or

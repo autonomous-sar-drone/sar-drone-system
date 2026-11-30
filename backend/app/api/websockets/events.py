@@ -5,6 +5,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from app.api.schemas.telemetry import telemetry_event_from_sample
 from app.api.schemas.mission_execution import mission_update_event_from_snapshot
 from app.runtime.mission_hub import MissionHub
+from app.coverage.publication import CoveragePublication
 from app.runtime.telemetry_hub import TelemetryHub
 from app.runtime.terrain_readiness import TerrainReadiness
 from app.vision.vision_runtime import VisionRuntime
@@ -17,6 +18,9 @@ router = APIRouter()
 
 @router.websocket("/ws/events")
 async def events_websocket(websocket: WebSocket) -> None:
+    coverage: CoveragePublication | None = getattr(websocket.app.state, "coverage_publication", None)
+    coverage_revision = coverage.revision if coverage is not None else 0
+
     await websocket.accept()
 
     telemetry_hub: TelemetryHub = websocket.app.state.telemetry_hub
@@ -103,7 +107,12 @@ async def events_websocket(websocket: WebSocket) -> None:
                 terrain_wait = asyncio.create_task(terrain.wait_for_change(terrain_latest))
                 pending.add(terrain_wait)
 
-            # one socket carries telemetry, mission, vision health and candidate updates
+            coverage_wait = None
+            if coverage is not None:
+                coverage_wait = asyncio.create_task(coverage.wait_for_update(coverage_revision))
+                pending.add(coverage_wait)
+
+            # one socket carries telemetry, mission, vision health and coverage updates
             done, remaining = await asyncio.wait(
                 pending | {disconnect_wait},
                 return_when=asyncio.FIRST_COMPLETED,
@@ -124,6 +133,11 @@ async def events_websocket(websocket: WebSocket) -> None:
             if terrain_wait is not None and terrain_wait in done:
                 terrain_latest = terrain.status
                 await websocket.send_json({"type": "terrain_status", "data": terrain_latest.wire()})
+
+            if coverage_wait is not None and coverage_wait in done:
+                event = coverage_wait.result()
+                coverage_revision = event["data"]["revision"]
+                await websocket.send_json(event)
 
             if telemetry_wait in done:
                 telemetry_version, sample = telemetry_wait.result()

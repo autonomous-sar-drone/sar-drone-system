@@ -2,6 +2,7 @@ from fastapi import FastAPI
 
 from app.api.routes.missions import router as missions_router
 from app.api.routes.terrain import router as terrain_router
+from app.api.routes.coverage import router as coverage_router
 from app.api.routes.vision import router as vision_router
 from app.api.routes.detections import router as detections_router
 from app.api.routes.route_planning import router as route_planning_router
@@ -17,5 +18,6 @@ app.include_router(manual_control_router)
 app.include_router(route_planning_router)
 app.include_router(missions_router)
 app.include_router(terrain_router)
+app.include_router(coverage_router)
 app.include_router(vision_router)
 app.include_router(detections_router)
