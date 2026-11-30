@@ -12,6 +12,7 @@ import {
 } from '../planning/planningState';
 import { ManualFlightLegend } from './ManualFlightLegend';
 import type { ActionState, MissionActions } from './missionActions';
+import { hasTerrainMessage, type TerrainGate } from './terrainGate';
 import { MISSION_STATE_COPY, isLive, missionErrorMessage } from './missionCopy';
 import type { ManualFlightState } from './useManualFlightInput';
 import type { MissionCommands } from './useMissionCommands';
@@ -28,6 +29,11 @@ interface Props {
   actions: MissionActions;
   /** PHASE 2. Keyboard flight state, for the legend. */
   manual: ManualFlightState;
+  /**
+   * PHASE 3. Terrain readiness. The action table is already gated by the time it
+   * gets here; this is only for the banner, which appears on a genuine failure.
+   */
+  terrainGate?: TerrainGate;
 }
 
 const ISSUE_COPY = {
@@ -92,6 +98,7 @@ export function MissionControls({
   onStartNewSearch,
   actions,
   manual,
+  terrainGate: gate,
 }: Props) {
   const mode = editMode(planning);
   const { vertices } = planning.searchArea;
@@ -297,6 +304,14 @@ export function MissionControls({
         {buttons}
         {note && <p className="controls__hint">{note}</p>}
       </div>
+      {/* PHASE 3. Only on a genuine terrain failure. Preparing and ready stay
+          silent, because a permanent status badge nobody can act on is noise and
+          the gating has already removed the controls it affects. */}
+      {gate !== undefined && hasTerrainMessage(gate) && (
+        <p className="controls__terrain" role="alert">
+          {gate.message}
+        </p>
+      )}
       {/* Only while the backend says the aircraft is under manual control, so the
           legend is never on screen when the keys would do nothing. */}
       {actions.manualActive && (

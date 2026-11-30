@@ -22,6 +22,7 @@ function mission(
     holdReason: null,
     activeRevisitCandidateId: null,
     manualControlReady: true,
+    routeProgress: null,
     ...extra,
   };
 }

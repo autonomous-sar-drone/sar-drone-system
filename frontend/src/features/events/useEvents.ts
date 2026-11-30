@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { CoverageUpdateData, TerrainStatus } from '../../types/coverage';
 import { EventsClient, type SocketState } from '../../api/eventsClient';
 import { config } from '../../core/config';
 import type { MissionUpdateData } from '../../types/mission';
@@ -22,6 +23,10 @@ export interface EventsState {
   vision: VisionStatus | null;
   /** Most recent detection_update. useDetections reconciles these into a list. */
   detection: DetectionUpdateData | null;
+  /** PHASE 3. Most recent coverage_update; useCoverage reconciles these into tiles. */
+  coverage: CoverageUpdateData | null;
+  /** PHASE 3. Latest terrain readiness. Null before the first one arrives. */
+  terrain: TerrainStatus | null;
   /**
    * Increments on every socket RE-establishment, not the first connect. Consumers
    * holding collections the socket only streams incrementally use this to refetch
@@ -51,6 +56,8 @@ export function useEvents(
   const [mission, setMission] = useState<MissionUpdateData | null>(null);
   const [vision, setVision] = useState<VisionStatus | null>(null);
   const [detection, setDetection] = useState<DetectionUpdateData | null>(null);
+  const [coverage, setCoverage] = useState<CoverageUpdateData | null>(null);
+  const [terrain, setTerrain] = useState<TerrainStatus | null>(null);
   const [socketState, setSocketState] = useState<SocketState>('connecting');
   const [reconnectGeneration, setReconnectGeneration] = useState(0);
   const previousSocketState = useRef<SocketState | null>(null);
@@ -85,6 +92,14 @@ export function useEvents(
           // Only the newest is held here; useDetections spots revision gaps and
           // refetches, so an update lost between renders is still recovered.
           setDetection(message.data);
+        } else if (message.type === 'coverage_update') {
+          // Only the newest is held here. useCoverage spots revision gaps, session
+          // changes and geometry changes, and refetches the authoritative whole.
+          setCoverage(message.data);
+        } else if (message.type === 'terrain_status') {
+          // The backend sends the latest on connect and on every change, so the
+          // newest always wins. There is no revision to reconcile.
+          setTerrain(message.data);
         } else if (message.type === 'vision_status') {
           // revision is monotonic only WITHIN one sessionId. A backend restart opens
           // a new session whose revision starts low again, so comparing revisions
@@ -109,7 +124,7 @@ export function useEvents(
   // Last known values are deliberately kept when the link goes stale or offline (ST-016).
   const status = deriveLinkStatus(socketState, reading?.receivedAtMs ?? null, nowMs, staleMs);
   return {
-    reading, status, nowMs, mission, vision, detection,
+    reading, status, nowMs, mission, vision, detection, coverage, terrain,
     reconnectGeneration, socketOpen: socketState === 'open',
   };
 }

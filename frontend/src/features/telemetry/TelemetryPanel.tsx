@@ -52,10 +52,18 @@ export function TelemetryPanel({ reading, status, nowMs }: Props) {
         <dl className={`readouts${isOld ? ' readouts--old' : ''}`}>
           <Readout label="Latitude" value={formatLatitude(d.latitudeDeg)} />
           <Readout label="Longitude" value={formatLongitude(d.longitudeDeg)} />
+          {/*
+            PHASE 3. The main altitude is now height above the GROUND beneath the
+            aircraft, which the backend computes from terrain. It is not derived
+            from relativeAltitudeM when absent: that measures from the takeoff
+            point, and over sloping ground the two differ by the whole slope, so a
+            fallback would put a fabricated number under a label that says ground.
+          */}
           <Readout
             label="Altitude"
-            value={`${d.relativeAltitudeM.toFixed(1)} m`}
-            detail="Above takeoff point"
+            value={d.altitudeAglM === null ? 'Unavailable' : `${d.altitudeAglM.toFixed(1)} m`}
+            detail="Above ground"
+            muted={d.altitudeAglM === null}
           />
           <Readout
             label="Heading"

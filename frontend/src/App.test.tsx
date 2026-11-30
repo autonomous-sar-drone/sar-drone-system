@@ -28,6 +28,7 @@ function missionUpdate(missionState: MissionState, extra: Partial<MissionUpdateD
     holdReason: null,
     activeRevisitCandidateId: null,
     manualControlReady: false,
+    routeProgress: null,
     timestamp: '2026-10-26T16:00:00Z',
     ...extra,
   };
@@ -36,7 +37,12 @@ function missionUpdate(missionState: MissionState, extra: Partial<MissionUpdateD
 beforeEach(() => {
   events = {
     reading: null, status: 'connecting', nowMs: 0, mission: null, vision: null,
-    detection: null, reconnectGeneration: 0, socketOpen: true,
+    detection: null,
+    coverage: null,
+    // A healthy system is the default for these tests. Terrain readiness gates the
+    // actions that authorize flight, and it has its own tests below.
+    terrain: { state: 'READY', message: null },
+    reconnectGeneration: 0, socketOpen: true,
   };
 });
 
@@ -301,7 +307,9 @@ describe('new search after completed execution', () => {
 
     await act(async () => fireEvent.click(controls().getByRole('button', { name: 'Commence mission' })));
     const calls = fetchMock.mock.calls as unknown as [string, RequestInit][];
-    const missionCalls = calls.map(([url]) => url).filter((url) => url !== '/api/detections');
+    // Collections the console loads on mount, which are not part of this sequence.
+    const onMount = ['/api/detections', '/api/coverage'];
+    const missionCalls = calls.map(([url]) => url).filter((url) => !onMount.includes(url));
     expect(missionCalls).toEqual(['/api/routes/preview', '/api/missions/commence']);
     expect(JSON.parse(callTo(fetchMock, '/api/missions/commence')[1].body as string)).toEqual({ planId: 'plan-2' });
     // The HTTP response isn't authoritative for UI mission state; only WS updates are.

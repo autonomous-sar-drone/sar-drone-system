@@ -10,7 +10,11 @@ import type { DetectionCandidate } from '../../types/detections';
 import type { Route } from '../../types/routes';
 import type { EditMode } from '../planning/planningState';
 import { canAppendVertex, canClose, type LatLon } from '../searchArea/geometry';
+import type { RouteProgress } from '../../types/coverage';
+import { CoverageLayers } from '../coverage/coverageLayer';
+import type { CoverageTile } from '../coverage/coverageState';
 import { DetectionMarkerLayer, REVISIT_CLOSED, type RevisitPolicy } from './detectionMarkerLayer';
+import { progressAppliesTo, routeSegments } from './routeProgress';
 import { headingSegment, type DronePose } from './headingIndicator';
 import { INITIAL_ZOOM, MAP_COLORS, SNAP_PX, initialCenter, mapStyle } from './mapConfig';
 
@@ -32,6 +36,14 @@ export interface MapViewProps {
   revisitPolicy?: RevisitPolicy;
   /** PHASE 2. Receives a candidate id only; never a coordinate. */
   onRevisitDetection?: (candidateId: string) => void;
+  /** PHASE 3. Observed ground, keyed by tile. Drawn under every other layer. */
+  coverageTiles?: ReadonlyMap<string, CoverageTile>;
+  /** PHASE 3. Backend-reported progress through the planned route. */
+  routeProgress?: RouteProgress | null;
+  /** PHASE 3. The plan the running mission belongs to, for matching progress. */
+  missionPlanId?: string | null;
+  /** PHASE 3. The plan currently drawn, for matching progress. */
+  displayedPlanId?: string | null;
   /** Bump to re-center on the drone. */
   centerOnDroneRequest: number;
   /** Where "Show on map" asked to centre. nonce changes even for the same point. */
@@ -84,11 +96,19 @@ function addLayers(map: maplibregl.Map) {
     layout: { 'line-join': 'round', 'line-cap': 'round' },
     paint: { 'line-color': MAP_COLORS.casing, 'line-width': 6 },
   });
+  // PHASE 3. Completed legs go green, the active leg is widened, and everything
+  // else keeps the ordinary route blue. With no progress reported every segment
+  // falls through to that blue, which is exactly how the route looked before.
   map.addLayer({
     id: 'route-line', type: 'line', source: 'route',
     filter: ['==', ['geometry-type'], 'LineString'],
     layout: { 'line-join': 'round', 'line-cap': 'round' },
-    paint: { 'line-color': MAP_COLORS.route, 'line-width': 3 },
+    paint: {
+      'line-color': [
+        'case', ['==', ['get', 'completed'], true], MAP_COLORS.routeFlown, MAP_COLORS.route,
+      ],
+      'line-width': ['case', ['==', ['get', 'active'], true], 5, 3],
+    },
   });
   map.addLayer({
     id: 'route-start', type: 'circle', source: 'route',
@@ -325,7 +345,11 @@ export function MapView(props: MapViewProps) {
     };
   }, []);
 
-  const { vertices, closed, mode, selectedIndex, shapeInvalid, route, drone, detections, centerOnDroneRequest, focus, revisitPolicy } =
+  const {
+    vertices, closed, mode, selectedIndex, shapeInvalid, route, drone, detections,
+    centerOnDroneRequest, focus, revisitPolicy,
+    coverageTiles, routeProgress, missionPlanId, displayedPlanId,
+  } =
     props;
 
   // Search-area polygon (closed) or polyline (still drawing).
@@ -364,14 +388,27 @@ export function MapView(props: MapViewProps) {
       return;
     }
     const coords = route.waypoints.map(toCoord);
+    // Progress only styles the route it was measured against. A mismatch falls
+    // back to null, which draws the ordinary route rather than marking legs of one
+    // plan as flown on another plan's geometry.
+    const applies = progressAppliesTo(
+      routeProgress ?? null, missionPlanId ?? null, displayedPlanId ?? null, coords.length,
+    );
+    const segments = routeSegments(coords, applies ? (routeProgress ?? null) : null);
     setData(map, 'route', {
       type: 'FeatureCollection',
       features: [
-        { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: coords } },
+        ...segments.map((segment) => ({
+          type: 'Feature' as const,
+          properties: {
+            index: segment.index, completed: segment.completed, active: segment.active,
+          },
+          geometry: { type: 'LineString' as const, coordinates: segment.coordinates },
+        })),
         { type: 'Feature', properties: { role: 'start' }, geometry: { type: 'Point', coordinates: coords[0] } },
       ],
     });
-  }, [ready, route]);
+  }, [ready, route, routeProgress, missionPlanId, displayedPlanId]);
 
   // Drone marker from telemetry_update.
   useEffect(() => {
@@ -399,6 +436,28 @@ export function MapView(props: MapViewProps) {
       map.jumpTo({ center: toCoord(drone) });
     }
   }, [ready, drone]);
+
+  // PHASE 3. Coverage is one image source per tile, rebuilt only for tiles whose
+  // observed set actually changed. Held in a ref so the same instance survives
+  // re-renders and can clean its own sources up.
+  const coverageLayers = useRef<CoverageLayers | null>(null);
+  useEffect(() => {
+    if (!ready) return;
+    const layers = new CoverageLayers();
+    coverageLayers.current = layers;
+    return () => {
+      const map = mapRef.current;
+      // The map may already be torn down, in which case its sources went with it.
+      if (map !== null) layers.clear(map);
+      coverageLayers.current = null;
+    };
+  }, [ready]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !ready) return;
+    coverageLayers.current?.sync(map, coverageTiles ?? new Map());
+  }, [ready, coverageTiles]);
 
   // Detection markers are DOM overlays, not a layer: they carry a visible number and
   // need a real hover target, neither of which a glyph-less symbol layer can give.

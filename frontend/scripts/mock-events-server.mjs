@@ -55,6 +55,214 @@ for (let i = 0; i < LANES; i++) {
   waypoints.push({ x: x0, y }, { x: x1, y });
 }
 
+// ---------------------------------------------------------------------------
+// PHASE 3 coverage (contract reply of 25 November, C-01 to C-09).
+// 128 x 128 cell tiles at 2 m, so a tile is 256 m square. Cells are row-major with
+// row 0 north and column 0 west, and tile ids are signed.
+const CELL_M = 2;
+const TILE_CELLS = 128;
+const TILE_M = CELL_M * TILE_CELLS;
+const CAMERA_SWATH_M = 17; // half-width of the ground the camera is taken to see
+const COVERAGE_HZ = 2;
+
+/** Observed cells per tile key, plus the corners each tile was created with. */
+let coverageTiles = new Map();
+let coverageRevision = 0;
+let coveragePending = new Map();
+let coverageDirty = false;
+let coverageReset = false;
+
+const floorDiv = (a, b) => Math.floor(a / b);
+
+/** Tile corners as [lon, lat] in NW, NE, SE, SW order, from the tile's metre bounds. */
+function tileCorners(tileRow, tileCol) {
+  const northM = -(tileRow * TILE_M);
+  const southM = -((tileRow + 1) * TILE_M);
+  const westM = tileCol * TILE_M;
+  const eastM = (tileCol + 1) * TILE_M;
+  const lat = (m) => ORIGIN.lat + m / M_PER_DEG_LAT;
+  const lon = (m) => ORIGIN.lon + m / M_PER_DEG_LON;
+  return [
+    [lon(westM), lat(northM)],
+    [lon(eastM), lat(northM)],
+    [lon(eastM), lat(southM)],
+    [lon(westM), lat(southM)],
+  ];
+}
+
+/** Mark one ground point as observed. northM/eastM are metres from the origin. */
+function observe(northM, eastM) {
+  const globalRow = floorDiv(-northM, CELL_M);
+  const globalCol = floorDiv(eastM, CELL_M);
+  const tileRow = floorDiv(globalRow, TILE_CELLS);
+  const tileCol = floorDiv(globalCol, TILE_CELLS);
+  const index = (globalRow - tileRow * TILE_CELLS) * TILE_CELLS + (globalCol - tileCol * TILE_CELLS);
+  const key = `${tileRow},${tileCol}`;
+
+  let tile = coverageTiles.get(key);
+  if (!tile) {
+    tile = { tileRow, tileCol, corners: tileCorners(tileRow, tileCol), cells: new Set() };
+    coverageTiles.set(key, tile);
+  }
+  if (tile.cells.has(index)) return; // already observed; never re-sent
+  tile.cells.add(index);
+
+  let pending = coveragePending.get(key);
+  if (!pending) {
+    pending = [];
+    coveragePending.set(key, pending);
+  }
+  pending.push(index);
+  coverageDirty = true;
+}
+
+/** Sweep the camera footprint under the aircraft. */
+function accumulateCoverage() {
+  const r = CAMERA_SWATH_M;
+  for (let dy = -r; dy <= r; dy += CELL_M) {
+    for (let dx = -r; dx <= r; dx += CELL_M) {
+      if (dx * dx + dy * dy > r * r) continue;
+      observe(pos.y + dy, pos.x + dx);
+    }
+  }
+}
+
+function observedCellTotal() {
+  let total = 0;
+  for (const tile of coverageTiles.values()) total += tile.cells.size;
+  return total;
+}
+
+/** Whether the backend is adding to coverage right now (C-08). */
+function accumulating() {
+  return (
+    execution !== null &&
+    execution.missionState === 'RUNNING' &&
+    execution.flightActivity === 'SEARCHING'
+  );
+}
+
+/** Clear availability, exactly as the contract's server-side table states it. */
+function clearAvailability() {
+  if (observedCellTotal() === 0) {
+    return { canClear: false, reason: 'There is no coverage to clear.' };
+  }
+  const state = execution?.missionState ?? 'IDLE';
+  if (state === 'RUNNING') {
+    return { canClear: false, reason: 'Stop or pause the search before clearing coverage.' };
+  }
+  if (state === 'PREFLIGHT_CHECK' || state === 'RETURNING_HOME') {
+    return {
+      canClear: false,
+      reason: 'Not available while the aircraft is taking off or returning home.',
+    };
+  }
+  return { canClear: true, reason: null };
+}
+
+/** A rough percentage so the panel has something real to show. */
+function coveragePercent() {
+  if (!execution) return null;
+  const target = 4000; // cells the mock treats as a full search area
+  return Math.round(Math.min(100, (observedCellTotal() / target) * 100) * 10) / 10;
+}
+
+function coverageStatusFields() {
+  const { canClear, reason } = clearAvailability();
+  return {
+    planId: execution?.planId ?? null,
+    coveragePercent: coveragePercent(),
+    accumulating: accumulating(),
+    canClear,
+    clearUnavailableReason: reason,
+  };
+}
+
+/**
+ * PHASE 3. Terrain readiness. READY by default; --terrain=PREPARING or
+ * --terrain=UNAVAILABLE exercises the gating and the operator banner.
+ */
+const TERRAIN_IDX = args.indexOf('--terrain');
+const TERRAIN_STATE = TERRAIN_IDX >= 0 ? args[TERRAIN_IDX + 1] : 'READY';
+
+function terrainFrame() {
+  return {
+    type: 'terrain_status',
+    data: {
+      state: TERRAIN_STATE,
+      message:
+        TERRAIN_STATE === 'UNAVAILABLE'
+          ? 'Terrain data is unavailable for this operating area. Flight cannot start.'
+          : null,
+    },
+  };
+}
+
+/** Route progress, counted off the mock's own lawnmower legs. */
+function routeProgressFor() {
+  if (!execution) return null;
+  const totalSegments = waypoints.length - 1;
+  // target is the waypoint being flown to, so everything before it is behind us.
+  const completed = [];
+  for (let i = 0; i < Math.max(0, target - 1); i++) completed.push(i);
+  const onRoute = execution.missionState === 'RUNNING' && execution.flightActivity === 'SEARCHING';
+  return {
+    completedSegmentIndices: completed,
+    activeSegmentIndex: onRoute && target - 1 < totalSegments ? Math.max(0, target - 1) : null,
+    totalSegments,
+  };
+}
+
+function coverageSnapshotBody() {
+  const tiles = [];
+  for (const tile of coverageTiles.values()) {
+    const bytes = Buffer.alloc((TILE_CELLS * TILE_CELLS) / 8);
+    for (const index of tile.cells) bytes[index >> 3] |= 1 << (index & 7);
+    tiles.push({
+      tileRow: tile.tileRow,
+      tileCol: tile.tileCol,
+      cornersLonLat: tile.corners,
+      observedBitmap: bytes.toString('base64'),
+    });
+  }
+  return {
+    sessionId: SESSION_ID,
+    revision: coverageRevision,
+    tiles,
+    ...coverageStatusFields(),
+  };
+}
+
+/** One coverage_update, carrying only what changed since the last revision. */
+function coverageFrame() {
+  coverageRevision += 1;
+  const tileUpdates = [];
+  for (const [key, addedCells] of coveragePending) {
+    const tile = coverageTiles.get(key);
+    if (!tile) continue;
+    tileUpdates.push({
+      tileRow: tile.tileRow,
+      tileCol: tile.tileCol,
+      // Every touched tile carries its corners, including its first appearance.
+      cornersLonLat: tile.corners,
+      addedCells,
+    });
+  }
+  coveragePending = new Map();
+  const frame = {
+    type: 'coverage_update',
+    data: {
+      sessionId: SESSION_ID,
+      revision: coverageRevision,
+      reset: coverageReset,
+      tileUpdates,
+      ...coverageStatusFields(),
+    },
+  };
+  coverageReset = false;
+  return frame;
+}
+
 let pos = { ...waypoints[0] };
 let target = 1;
 let headingDeg = 90;
@@ -85,6 +293,9 @@ function step(dt) {
       relativeAltitudeM: ALT_M + Math.sin(tick / 10) * 0.3,
       headingDeg: NULL_HEADING ? null : Math.round(headingDeg * 100) / 100,
       groundSpeedMps: SPEED_MPS + Math.sin(tick / 7) * 0.1,
+      // PHASE 3. The backend computes this from terrain; the mock pretends the
+      // ground rises gently eastward so the two altitudes visibly differ.
+      altitudeAglM: Math.max(0, ALT_M - pos.x * 0.01 + Math.sin(tick / 10) * 0.3),
     },
   };
   tick++;
@@ -248,6 +459,8 @@ function publishTelemetry(altitudeM, groundSpeedMps = 0) {
       relativeAltitudeM: altitudeM,
       headingDeg: NULL_HEADING ? null : Math.round(headingDeg * 100) / 100,
       groundSpeedMps,
+      // PHASE 3, same pretend slope as the autonomous path above.
+      altitudeAglM: Math.max(0, altitudeM - pos.x * 0.01),
     },
   };
   tick++;
@@ -297,6 +510,9 @@ function missionFrame() {
       holdReason: execution.holdReason,
       activeRevisitCandidateId: execution.activeRevisitCandidateId,
       manualControlReady: execution.manualControlReady,
+      // PHASE 3 (C-10). Reset per execution, and no active leg unless the
+      // aircraft is actually flying the route.
+      routeProgress: routeProgressFor(),
     },
   };
 }
@@ -609,6 +825,36 @@ const server = createServer(async (req, res) => {
     return res.end(SNAPSHOT_JPEG);
   }
 
+  if (req.method === 'GET' && path === '/api/coverage') {
+    return sendJson(res, 200, coverageSnapshotBody());
+  }
+
+  if (req.method === 'POST' && path === '/api/coverage/clear') {
+    const { canClear, reason } = clearAvailability();
+    if (!canClear) {
+      console.log(`POST /api/coverage/clear -> 409 ${reason}`);
+      return sendJson(res, 409, {
+        detail: { code: 'COVERAGE_ACTION_NOT_ALLOWED', message: reason, details: {} },
+      });
+    }
+    coverageTiles = new Map();
+    coveragePending = new Map();
+    coverageReset = true;
+    // Broadcast first, so the revision this response reports is one the socket has
+    // actually delivered. Bumping the revision here and letting the next heartbeat
+    // bump it again would leave a hole in the socket's sequence, and every client
+    // watching it would see a gap and refetch for no reason.
+    broadcast(coverageFrame());
+    coverageDirty = false;
+    console.log('POST /api/coverage/clear -> 200 (history cleared)');
+    // The response IS the new authoritative state, so the console needs no refetch.
+    return sendJson(res, 200, coverageSnapshotBody());
+  }
+
+  if (req.method === 'GET' && path === '/api/terrain/status') {
+    return sendJson(res, 200, terrainFrame().data);
+  }
+
   if (req.method === 'GET' && path === '/api/detections') {
     return sendJson(res, 200, { sessionId: SESSION_ID, revision: detectionRevision, candidates });
   }
@@ -679,6 +925,9 @@ wss.on('connection', (socket) => {
   if (latest) socket.send(JSON.stringify(latest));
   if (execution) socket.send(JSON.stringify(missionFrame()));
   socket.send(JSON.stringify(visionFrame()));
+  // PHASE 3. The contract says the latest terrain status goes out on every
+  // connect and reconnect, before any change events.
+  socket.send(JSON.stringify(terrainFrame()));
   socket.on('close', () => console.log(`events client disconnected (${wss.clients.size} total)`));
 });
 
@@ -773,6 +1022,10 @@ setInterval(() => {
     publishTelemetry(manualAltitudeM);
   }
 
+  // PHASE 3. Coverage grows only during the autonomous search, per C-08, so a
+  // manual excursion or a revisit leaves the percentage where it was.
+  if (accumulating()) accumulateCoverage();
+
   if (stalled() || !latest) return;
   broadcast(latest);
 
@@ -784,12 +1037,24 @@ setInterval(() => {
 
 setInterval(() => broadcast(visionFrame()), 2000);
 
+// PHASE 3. Batched coverage at roughly 2 Hz. A status-only frame still goes out
+// when nothing new was observed, so the console sees accumulating and canClear
+// change without waiting for the aircraft to move.
+setInterval(() => {
+  if (!coverageDirty && coverageTiles.size === 0 && !execution) return;
+  broadcast(coverageFrame());
+  coverageDirty = false;
+}, 1000 / COVERAGE_HZ);
+
 server.listen(PORT);
 console.log(`mock backend on http://localhost:${PORT}`);
-console.log(`  ws   /ws/events            telemetry, mission, vision, detections`);
+console.log(`  ws   /ws/events            telemetry, mission, vision, detections,`);
+console.log(`                             PHASE 3 coverage and terrain status`);
 console.log(`  ws   /ws/manual-control    PHASE 2 manual flight`);
 console.log(`  http /api/routes/preview, /api/missions/*, /api/detections/*`);
+console.log(`  http /api/coverage, /api/coverage/clear, /api/terrain/status  PHASE 3`);
 console.log(`  http /api/camera/stream.mjpg (placeholder imagery)`);
+console.log(`  terrain ${TERRAIN_STATE}  (--terrain PREPARING | UNAVAILABLE to try the gating)`);
 if (FORCED_ERROR) console.log(`every preview will fail with ${FORCED_ERROR}`);
 if (STALL_EVERY_S) console.log(`stalling ${STALL_FOR_S}s every ${STALL_EVERY_S}s`);
 if (NULL_HEADING) console.log('heading reported as null');

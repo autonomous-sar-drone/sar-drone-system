@@ -4,6 +4,7 @@
  * backend/app/api/routes/missions.py on feature/backend-mission-execution.
  * If the backend schema changes, change it here in the same PR.
  */
+import type { RouteProgress } from './coverage';
 import type { LatLon } from '../features/searchArea/geometry';
 import type { AltitudeReference } from './routes';
 
@@ -121,6 +122,11 @@ export interface MissionExecution {
    * letting the console offer a control channel that does not exist.
    */
   manualControlReady: boolean;
+  /**
+   * PHASE 3 (C-10), server-owned. Null when the backend does not report progress,
+   * in which case the route is drawn exactly as it was before this slice.
+   */
+  routeProgress: RouteProgress | null;
 }
 
 /**

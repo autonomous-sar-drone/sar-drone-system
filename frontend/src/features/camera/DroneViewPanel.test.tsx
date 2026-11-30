@@ -30,6 +30,7 @@ function mission(missionState: MissionState, extra: Partial<MissionUpdateData> =
     holdReason: null,
     activeRevisitCandidateId: null,
     manualControlReady: false,
+    routeProgress: null,
     timestamp: '2026-11-07T15:00:00.000Z',
     ...extra,
   };

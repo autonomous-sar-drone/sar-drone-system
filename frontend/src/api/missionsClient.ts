@@ -15,6 +15,7 @@ import type {
   MissionExecution,
   MissionState,
 } from '../types/mission';
+import type { RouteProgress } from '../types/coverage';
 import {
   FLIGHT_ACTIVITIES,
   HOLD_REASONS,
@@ -61,6 +62,44 @@ export function parseHoldReason(raw: unknown): HoldReason | null {
     : null;
 }
 
+/**
+ * Progress through the planned route (C-10). Optional: absent means a backend
+ * without the coverage slice, and the route is drawn exactly as it was before.
+ *
+ * Returns null on anything malformed rather than a partial object. Half of a
+ * progress report would style some legs as flown on no evidence, and "the route
+ * looks ordinary" is a far safer failure than "these legs are done".
+ */
+export function parseRouteProgress(raw: unknown): RouteProgress | null {
+  if (!isObj(raw)) return null;
+  if (!Array.isArray(raw.completedSegmentIndices)) return null;
+  if (typeof raw.totalSegments !== 'number' || !Number.isInteger(raw.totalSegments)) return null;
+  if (raw.totalSegments < 0) return null;
+
+  const inRange = (value: unknown): value is number =>
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value < (raw.totalSegments as number);
+
+  if (!raw.completedSegmentIndices.every(inRange)) return null;
+
+  let activeSegmentIndex: number | null = null;
+  if (raw.activeSegmentIndex !== undefined && raw.activeSegmentIndex !== null) {
+    if (!inRange(raw.activeSegmentIndex)) return null;
+    activeSegmentIndex = raw.activeSegmentIndex;
+  }
+
+  return {
+    // Deduplicated and sorted so the styling cannot depend on arrival order.
+    completedSegmentIndices: [...new Set(raw.completedSegmentIndices as number[])].sort(
+      (a, b) => a - b,
+    ),
+    activeSegmentIndex,
+    totalSegments: raw.totalSegments,
+  };
+}
+
 export function parseExecution(raw: unknown): MissionExecution | null {
   if (!isObj(raw)) return null;
   if (typeof raw.executionId !== 'string' || typeof raw.planId !== 'string') return null;
@@ -85,6 +124,7 @@ export function parseExecution(raw: unknown): MissionExecution | null {
       typeof raw.activeRevisitCandidateId === 'string' && raw.activeRevisitCandidateId !== ''
         ? raw.activeRevisitCandidateId
         : null,
+    routeProgress: parseRouteProgress(raw.routeProgress),
     // Anything other than an explicit true is treated as not ready. Manual flight is
     // the one action that moves the aircraft by hand, so it stays off by default.
     manualControlReady: raw.manualControlReady === true,

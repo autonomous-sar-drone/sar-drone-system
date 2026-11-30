@@ -3,6 +3,9 @@ import type { HoldReason, MissionUpdateData } from '../../types/mission';
 import { formatArea, formatMeters } from '../planning/format';
 import { editMode, localIssue, type PlanningState } from '../planning/planningState';
 import { polygonAreaM2 } from '../searchArea/geometry';
+import type { Coverage } from '../coverage/useCoverage';
+import { formatPercent, isEmpty, visiblePercent } from '../coverage/coverageState';
+import { progressSummary } from '../map/routeProgress';
 import { activityLabel } from './missionActions';
 import { MISSION_STATE_COPY } from './missionCopy';
 
@@ -33,6 +36,10 @@ const HOLD_REASON_COPY: Record<HoldReason, string> = {
   OPERATOR_PAUSE: 'You paused the search',
   MANUAL_RELEASE: 'Manual control handed back',
   REVISIT_ARRIVAL: 'Arrived at the stored viewpoint',
+  // Stopped on the way to a sighting, so the aircraft is at neither the viewpoint
+  // nor the route. Typed as a total Record on purpose: adding a hold reason to the
+  // contract without wording for it here is a compile error, not a blank row.
+  REVISIT_CANCELED: 'Revisit canceled part-way',
 };
 
 function areaLabel(s: PlanningState): string {
@@ -55,9 +62,13 @@ interface Props {
   mission: MissionUpdateData | null;
   /** PHASE 2. Operator-facing number of the candidate being revisited, if any. */
   revisitNumber?: number | null;
+  /** PHASE 3. Coverage state and the backend-owned Clear availability. */
+  coverage?: Coverage | null;
 }
 
-export function MissionStatusPanel({ planning, mission, revisitNumber = null }: Props) {
+export function MissionStatusPanel({
+  planning, mission, revisitNumber = null, coverage = null,
+}: Props) {
   const rows: Array<[string, string]> = [
     ['Mission', missionLabel(planning, mission, revisitNumber)],
     ['Search area', areaLabel(planning)],
@@ -75,6 +86,21 @@ export function MissionStatusPanel({ planning, mission, revisitNumber = null }: 
       `${t.latitudeDeg.toFixed(5)}, ${t.longitudeDeg.toFixed(5)} at ${t.altitudeM.toFixed(0)} m`,
     ]);
   }
+  // PHASE 3. The percentage the backend measured, shown only while it belongs to
+  // the plan on screen. Never computed here from tiles, pixels or route progress.
+  const shownPercent =
+    coverage === null ? null : visiblePercent(coverage.state, planning.plan?.planId ?? null);
+  rows.push(['Coverage', formatPercent(shownPercent)]);
+
+  // Coverage can be frozen while the overlay still shows real history, so a
+  // stalled percentage reads as deliberate rather than as a stuck console.
+  if (coverage !== null && !coverage.state.accumulating && !isEmpty(coverage.state)) {
+    rows.push(['Coverage status', 'Paused']);
+  }
+
+  const legs = progressSummary(mission?.routeProgress ?? null);
+  if (legs !== null) rows.push(['Route progress', legs]);
+
   if (planning.plan) {
     const { metrics, planningUsed } = planning.plan;
     rows.push(
@@ -82,12 +108,29 @@ export function MissionStatusPanel({ planning, mission, revisitNumber = null }: 
       ['Search altitude', `${planningUsed.searchAltitudeM} m above takeoff`],
       ['Lane spacing', `${planningUsed.laneSpacingM} m`],
     );
-  } else {
-    rows.push(['Coverage', 'No data']);
   }
 
   return (
-    <Panel title="Mission status" area="mission">
+    <Panel
+      title="Mission status"
+      area="mission"
+      actions={
+        coverage === null ? undefined : (
+          <button
+            type="button"
+            className="btn btn--small"
+            // Backend-owned. The console does not recreate the availability rules,
+            // it shows the reason the backend gave for them.
+            disabled={!coverage.canClear || coverage.clearing}
+            title={coverage.clearUnavailableReason ?? undefined}
+            aria-busy={coverage.clearing}
+            onClick={() => void coverage.clear()}
+          >
+            {coverage.clearing ? 'Clearing…' : 'Clear coverage history'}
+          </button>
+        )
+      }
+    >
       <dl className="status-list">
         {rows.map(([label, value]) => (
           <div key={label} className="status-list__row">
@@ -96,6 +139,11 @@ export function MissionStatusPanel({ planning, mission, revisitNumber = null }: 
           </div>
         ))}
       </dl>
+      {coverage?.clearError && (
+        <p className="status-error" role="alert">
+          {coverage.clearError.message}
+        </p>
+      )}
     </Panel>
   );
 }

@@ -160,6 +160,7 @@ describe('parseExecution with the Phase 2 fields', () => {
       holdReason: 'REVISIT_ARRIVAL',
       activeRevisitCandidateId: 'cand-4',
       manualControlReady: true,
+    routeProgress: null,
     });
     expect(parsed?.flightActivity).toBe('REVISITING');
     expect(parsed?.holdReason).toBe('REVISIT_ARRIVAL');
@@ -279,6 +280,7 @@ describe('Phase 2 routes', () => {
       missionState: 'PAUSED',
       flightActivity: 'MANUAL_CONTROL',
       manualControlReady: true,
+    routeProgress: null,
     });
     const result = await takeControls('exec-1', { fetchImpl });
     expect(result.ok).toBe(true);
