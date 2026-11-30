@@ -1,8 +1,17 @@
 #!/usr/bin/env node
 /**
  * Stand-in for the FastAPI backend so the frontend can be developed and demoed alone.
- *   - /ws/events: frozen telemetry_update contract for a simulated lawnmower flight
- *   - POST /api/routes/preview: W06 route preview contract, including its error shapes
+ *
+ * Covers the whole operator flow with no Webots, no SITL and no YOLO:
+ *   - /ws/events          telemetry_update, mission_update, vision_status, detection_update
+ *   - /ws/manual-control  PHASE 2 manual_ready / manual_input / manual_ack
+ *   - /api/routes/preview, /api/missions/*, /api/detections/*
+ *   - /api/camera/stream.mjpg and candidate snapshots (placeholder imagery)
+ *
+ * Manual flight really moves the aircraft on the map, so WASD / QE / Shift-Ctrl can
+ * be demonstrated end to end. None of this is flight code: it holds the same state
+ * the backend holds and speaks the same payloads, and nothing is ever decided in
+ * the browser.
  *
  *   npm run mock:events                      # normal feed at 4 Hz
  *   npm run mock:events -- --stall-every 20  # go silent 6s every 20s (tests "Telemetry stopped")
@@ -12,6 +21,7 @@
  */
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
+import { CAMERA_FRAME_JPEG, SNAPSHOT_JPEG } from './mock-media.mjs';
 
 const args = process.argv.slice(2);
 const flag = (name) => args.includes(`--${name}`);
@@ -216,51 +226,570 @@ function planRoute(body) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Mission execution, detections, vision health and the PHASE 2 contract
+//
+// A stand-in, not flight code. It holds the same state the backend holds and
+// speaks the same payloads, so the console can be demonstrated end to end with
+// no Webots, no SITL and no YOLO. State only ever moves here, never in the
+// browser: a click asks, and the socket is what answers.
+// ---------------------------------------------------------------------------
+const SESSION_ID = `mock-session-${Date.now().toString(36)}`;
+let manualAltitudeM = ALT_M;
+
+/** Report the current pose without advancing the lawnmower. */
+function publishTelemetry(altitudeM, groundSpeedMps = 0) {
+  latest = {
+    type: 'telemetry_update',
+    data: {
+      timestamp: new Date().toISOString(),
+      latitudeDeg: ORIGIN.lat + pos.y / M_PER_DEG_LAT,
+      longitudeDeg: ORIGIN.lon + pos.x / M_PER_DEG_LON,
+      relativeAltitudeM: altitudeM,
+      headingDeg: NULL_HEADING ? null : Math.round(headingDeg * 100) / 100,
+      groundSpeedMps,
+    },
+  };
+  tick++;
+}
+const ISO = () => new Date().toISOString();
+
+let execution = null;
+let visionRevision = 0;
+let detectionRevision = 0;
+let candidates = [];
+let runningSinceMs = null;
+let nextCandidateAtMs = null;
+const pendingTimers = new Set();
+
+/** A timer that can be cancelled when the mission moves on underneath it. */
+function later(ms, fn) {
+  const id = setTimeout(() => {
+    pendingTimers.delete(id);
+    fn();
+  }, ms);
+  pendingTimers.add(id);
+  return id;
+}
+function cancelPending() {
+  for (const id of pendingTimers) clearTimeout(id);
+  pendingTimers.clear();
+}
+
+function broadcast(message) {
+  const frame = JSON.stringify(message);
+  for (const client of wss.clients) if (client.readyState === 1) client.send(frame);
+}
+
+function missionFrame() {
+  return {
+    type: 'mission_update',
+    data: {
+      executionId: execution.executionId,
+      planId: execution.planId,
+      missionState: execution.missionState,
+      activeTarget: execution.activeTarget ?? null,
+      interruptionReason: execution.interruptionReason ?? null,
+      runtimeError: null,
+      timestamp: ISO(),
+      // PHASE 2
+      flightActivity: execution.flightActivity,
+      holdReason: execution.holdReason,
+      activeRevisitCandidateId: execution.activeRevisitCandidateId,
+      manualControlReady: execution.manualControlReady,
+    },
+  };
+}
+
+/** Every mission change goes through here, so the socket is never out of step. */
+function setMission(patch, note) {
+  execution = { ...execution, ...patch };
+  if (execution.missionState === 'RUNNING' && runningSinceMs === null) {
+    runningSinceMs = Date.now();
+    nextCandidateAtMs = Date.now() + 8000;
+  }
+  broadcast(missionFrame());
+  console.log(
+    `mission -> ${execution.missionState}` +
+      `${execution.flightActivity ? ` / ${execution.flightActivity}` : ''}` +
+      `${execution.holdReason ? ` (${execution.holdReason})` : ''}` +
+      `${note ? `  ${note}` : ''}`,
+  );
+}
+
+function executionBody() {
+  return {
+    executionId: execution.executionId,
+    planId: execution.planId,
+    missionState: execution.missionState,
+    activeTarget: execution.activeTarget ?? null,
+    interruptionReason: execution.interruptionReason ?? null,
+    flightActivity: execution.flightActivity,
+    holdReason: execution.holdReason,
+    activeRevisitCandidateId: execution.activeRevisitCandidateId,
+    manualControlReady: execution.manualControlReady,
+  };
+}
+
+const conflict = (message, details = {}) => ({
+  status: 409,
+  body: { detail: { code: 'MISSION_ACTION_NOT_ALLOWED', message, details } },
+});
+
+// --- detections ------------------------------------------------------------
+
+function makeCandidate() {
+  const number = candidates.length + 1;
+  // Every third sighting has no usable capture pose, so the disabled Revisit
+  // control is visible in a demo rather than only in tests.
+  const hasViewpoint = number % 3 !== 0;
+  return {
+    candidateId: `mock-cand-${number}`,
+    candidateNumber: number,
+    executionId: execution?.executionId ?? null,
+    status: 'PENDING',
+    firstObservedAt: ISO(),
+    capturedAt: ISO(),
+    publishedAt: ISO(),
+    reviewedAt: null,
+    confidence: Math.round((0.62 + Math.random() * 0.33) * 100) / 100,
+    boundingBox: {
+      xPx: 120, yPx: 60, widthPx: 60, heightPx: 110,
+      frameWidthPx: 640, frameHeightPx: 360,
+    },
+    estimatedLocation: {
+      latitudeDeg: ORIGIN.lat + (pos.y + 6) / M_PER_DEG_LAT,
+      longitudeDeg: ORIGIN.lon + (pos.x + 6) / M_PER_DEG_LON,
+      method: hasViewpoint ? 'TERRAIN_RAYCAST' : 'CAMERA_POSITION_FALLBACK',
+      quality: hasViewpoint ? 'TERRAIN_ADJUSTED' : 'CAMERA_POSITION_ONLY',
+    },
+    snapshotUrl: `/api/detections/mock-cand-${number}/snapshot`,
+    // PHASE 2
+    revisitAvailable: hasViewpoint,
+    revisitUnavailableReason: hasViewpoint ? null : 'No capture pose was recorded for this sighting.',
+  };
+}
+
+function publishCandidate() {
+  const candidate = makeCandidate();
+  candidates.push(candidate);
+  detectionRevision += 1;
+  broadcast({
+    type: 'detection_update',
+    data: { sessionId: SESSION_ID, revision: detectionRevision, candidate },
+  });
+  console.log(`detection #${candidate.candidateNumber} published (confidence ${candidate.confidence})`);
+}
+
+function reviewCandidate(candidateId, decision) {
+  const candidate = candidates.find((c) => c.candidateId === candidateId);
+  if (!candidate) return { status: 404, body: { detail: { code: 'NOT_FOUND', message: 'No such candidate.', details: {} } } };
+  if (decision !== 'CONFIRM' && decision !== 'DISMISS') {
+    return { status: 422, body: { detail: { code: 'INVALID_DECISION', message: 'decision must be CONFIRM or DISMISS.', details: {} } } };
+  }
+  candidate.status = decision === 'CONFIRM' ? 'CONFIRMED' : 'DISMISSED';
+  candidate.reviewedAt = ISO();
+  detectionRevision += 1;
+  broadcast({
+    type: 'detection_update',
+    data: { sessionId: SESSION_ID, revision: detectionRevision, candidate },
+  });
+  console.log(`detection #${candidate.candidateNumber} -> ${candidate.status}`);
+  return { status: 200, body: { sessionId: SESSION_ID, revision: detectionRevision, candidate } };
+}
+
+// --- vision health ---------------------------------------------------------
+
+function visionFrame() {
+  visionRevision += 1;
+  return {
+    type: 'vision_status',
+    data: {
+      sessionId: SESSION_ID,
+      revision: visionRevision,
+      timestamp: ISO(),
+      camera: { state: 'LIVE', lastFrameAt: ISO() },
+      detector: { state: 'LIVE', lastInferenceAt: ISO() },
+      cameraOutageSeconds: null,
+      automaticRtlTriggered: false,
+    },
+  };
+}
+
+// --- mission commands ------------------------------------------------------
+
+function commence(body) {
+  const planId = body?.planId;
+  if (typeof planId !== 'string' || planId === '') {
+    return { status: 422, body: { detail: { code: 'INVALID_REQUEST', message: 'planId is required.', details: {} } } };
+  }
+  if (execution && ['RUNNING', 'PAUSED', 'PREFLIGHT_CHECK', 'RETURNING_HOME'].includes(execution.missionState)) {
+    return conflict('A search is already running.', { missionState: execution.missionState });
+  }
+  cancelPending();
+  candidates = [];
+  runningSinceMs = null;
+  execution = {
+    executionId: `mock-exec-${Date.now().toString(36)}`,
+    planId,
+    missionState: 'PREFLIGHT_CHECK',
+    activeTarget: null,
+    interruptionReason: null,
+    flightActivity: null,
+    holdReason: null,
+    activeRevisitCandidateId: null,
+    manualControlReady: false,
+  };
+  broadcast(missionFrame());
+  console.log('mission -> PREFLIGHT_CHECK  (arming, 2.5s)');
+  later(2500, () => setMission({ missionState: 'RUNNING', flightActivity: 'SEARCHING' }));
+  return { status: 200, body: executionBody() };
+}
+
+function command(name, body) {
+  if (!execution) return conflict('No search is running.');
+  const state = execution.missionState;
+  const activity = execution.flightActivity;
+
+  switch (name) {
+    case 'pause':
+      if (state !== 'RUNNING') return conflict('The search is not running.', { missionState: state });
+      setMission({ missionState: 'PAUSED', flightActivity: 'HOLDING', holdReason: 'OPERATOR_PAUSE' });
+      break;
+
+    case 'resume':
+      if (state !== 'PAUSED' || activity !== 'HOLDING') {
+        return conflict('The search is not holding.', { missionState: state, flightActivity: activity });
+      }
+      cancelPending();
+      setMission({ missionState: 'RUNNING', flightActivity: 'SEARCHING', holdReason: null, manualControlReady: false });
+      break;
+
+    case 'stop':
+      if (state !== 'RUNNING' && state !== 'PAUSED') {
+        return conflict('There is nothing to stop.', { missionState: state });
+      }
+      cancelPending();
+      setMission({
+        missionState: 'RETURNING_HOME', flightActivity: null, holdReason: null,
+        activeRevisitCandidateId: null, manualControlReady: false,
+        interruptionReason: 'OPERATOR_STOP',
+      });
+      later(5000, () => setMission({ missionState: 'COMPLETED' }));
+      break;
+
+    case 'continue':
+      if (state !== 'INTERRUPTED') return conflict('The search was not interrupted.', { missionState: state });
+      setMission({ missionState: 'RUNNING', flightActivity: 'SEARCHING', interruptionReason: null });
+      break;
+
+    // --- PHASE 2 ---
+    case 'take-controls':
+      if (state === 'RETURNING_HOME' || state === 'PREFLIGHT_CHECK' || state === 'COMPLETED') {
+        return conflict('Not while the aircraft is taking off or returning home.', { missionState: state });
+      }
+      if (activity === 'MANUAL_CONTROL') return conflict('You already have control.');
+      cancelPending();
+      // Readiness is deliberately a beat behind the state change: the console must
+      // wait for the aircraft to say it will accept input, not assume it.
+      setMission({
+        missionState: 'PAUSED', flightActivity: 'MANUAL_CONTROL',
+        holdReason: null, activeRevisitCandidateId: null, manualControlReady: false,
+      }, '(waiting on the vehicle)');
+      later(700, () => {
+        if (execution?.flightActivity !== 'MANUAL_CONTROL') return;
+        setMission({ manualControlReady: true }, '(ready for input)');
+        for (const socket of manualClients) sendManualReady(socket);
+      });
+      break;
+
+    case 'give-controls':
+      if (activity !== 'MANUAL_CONTROL') return conflict('Manual control is not active.', { flightActivity: activity });
+      manualAxes = { forward: 0, right: 0, up: 0, yaw: 0 };
+      setMission({
+        missionState: 'PAUSED', flightActivity: 'HOLDING',
+        holdReason: 'MANUAL_RELEASE', manualControlReady: false,
+      });
+      break;
+
+    case 'revisit': {
+      const candidateId = body?.candidateId;
+      if (typeof candidateId !== 'string' || candidateId === '') {
+        return { status: 422, body: { detail: { code: 'INVALID_REQUEST', message: 'candidateId is required.', details: {} } } };
+      }
+      const candidate = candidates.find((c) => c.candidateId === candidateId);
+      if (!candidate) return conflict('No such sighting.', { candidateId });
+      if (!candidate.revisitAvailable) {
+        return conflict('No stored viewpoint for that sighting.', { candidateId });
+      }
+      const canRevisit =
+        (state === 'RUNNING' && activity === 'SEARCHING') ||
+        (state === 'PAUSED' && activity === 'HOLDING' && execution.holdReason !== 'REVISIT_ARRIVAL');
+      if (!canRevisit) return conflict('The aircraft cannot start a revisit right now.', { missionState: state, flightActivity: activity });
+      cancelPending();
+      setMission({
+        missionState: 'PAUSED', flightActivity: 'REVISITING',
+        holdReason: null, activeRevisitCandidateId: candidateId, manualControlReady: false,
+      });
+      later(7000, () => {
+        if (execution?.flightActivity !== 'REVISITING') return;
+        // Arrived. The id is cleared so Cancel revisit stops being offered, and
+        // the hold reason is what tells the console this is a viewpoint hold.
+        setMission({
+          flightActivity: 'HOLDING', holdReason: 'REVISIT_ARRIVAL',
+          activeRevisitCandidateId: null,
+        });
+      });
+      break;
+    }
+
+    case 'cancel-revisit':
+      if (activity !== 'REVISITING') return conflict('No revisit is in progress.', { flightActivity: activity });
+      cancelPending();
+      setMission({
+        flightActivity: 'HOLDING', holdReason: 'OPERATOR_PAUSE', activeRevisitCandidateId: null,
+      });
+      break;
+
+    default:
+      return { status: 404, body: { detail: { code: 'UNKNOWN_COMMAND', message: name, details: {} } } };
+  }
+  return { status: 200, body: executionBody() };
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
 function sendJson(res, status, body) {
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(body));
 }
 
-const server = createServer((req, res) => {
-  if (req.method === 'POST' && req.url === '/api/routes/preview') {
+function readBody(req) {
+  return new Promise((resolve) => {
     let raw = '';
     req.on('data', (chunk) => (raw += chunk));
     req.on('end', () => {
-      let body;
       try {
-        body = JSON.parse(raw);
+        resolve(raw === '' ? {} : JSON.parse(raw));
       } catch {
-        return sendJson(res, 422, { detail: [{ msg: 'body is not valid JSON' }] });
+        resolve(null);
       }
-      const result = planRoute(body);
-      console.log(`POST /api/routes/preview -> ${result.status}${result.status === 200 ? '' : ` ${result.body.detail.code}`}`);
-      // Short delay so the UI's "generating" state is visible.
-      setTimeout(() => sendJson(res, result.status, result.body), 500);
     });
-    return;
+  });
+}
+
+/** Repeating single-frame MJPEG, so the camera panel has something to show. */
+function streamCamera(res) {
+  const boundary = 'mockframe';
+  res.writeHead(200, {
+    'Content-Type': `multipart/x-mixed-replace; boundary=${boundary}`,
+    'Cache-Control': 'no-store',
+    Connection: 'close',
+  });
+  const push = () => {
+    if (res.writableEnded) return;
+    res.write(`--${boundary}\r\nContent-Type: image/jpeg\r\nContent-Length: ${CAMERA_FRAME_JPEG.length}\r\n\r\n`);
+    res.write(CAMERA_FRAME_JPEG);
+    res.write('\r\n');
+  };
+  push();
+  const timer = setInterval(push, 200);
+  res.on('close', () => clearInterval(timer));
+}
+
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  const path = url.pathname;
+
+  if (req.method === 'GET' && path === '/api/camera/stream.mjpg') return streamCamera(res);
+
+  if (req.method === 'GET' && /^\/api\/detections\/[^/]+\/snapshot$/.test(path)) {
+    res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': SNAPSHOT_JPEG.length });
+    return res.end(SNAPSHOT_JPEG);
   }
+
+  if (req.method === 'GET' && path === '/api/detections') {
+    return sendJson(res, 200, { sessionId: SESSION_ID, revision: detectionRevision, candidates });
+  }
+
+  if (req.method === 'POST' && path === '/api/routes/preview') {
+    const body = await readBody(req);
+    if (body === null) return sendJson(res, 422, { detail: [{ msg: 'body is not valid JSON' }] });
+    const result = planRoute(body);
+    console.log(`POST /api/routes/preview -> ${result.status}${result.status === 200 ? '' : ` ${result.body.detail.code}`}`);
+    // Short delay so the UI's "generating" state is visible.
+    return setTimeout(() => sendJson(res, result.status, result.body), 500);
+  }
+
+  if (req.method === 'POST' && path === '/api/missions/commence') {
+    const body = await readBody(req);
+    const result = commence(body);
+    console.log(`POST ${path} -> ${result.status}`);
+    return sendJson(res, result.status, result.body);
+  }
+
+  const missionCommand = path.match(/^\/api\/missions\/([^/]+)\/([a-z-]+)$/);
+  if (req.method === 'POST' && missionCommand) {
+    const body = await readBody(req);
+    const requestedId = decodeURIComponent(missionCommand[1]);
+    // A stale browser tab must not be able to drive the current execution.
+    if (execution && requestedId !== execution.executionId) {
+      console.log(`POST ${path} -> 404 (stale execution id)`);
+      return sendJson(res, 404, { detail: { code: 'EXECUTION_NOT_FOUND', message: 'No such execution.', details: { requestedId } } });
+    }
+    const result = command(missionCommand[2], body);
+    console.log(`POST ${path} -> ${result.status}${result.status === 200 ? '' : ` ${result.body.detail.code}`}`);
+    return sendJson(res, result.status, result.body);
+  }
+
+  const review = path.match(/^\/api\/detections\/([^/]+)\/review$/);
+  if (req.method === 'POST' && review) {
+    const body = await readBody(req);
+    const result = reviewCandidate(decodeURIComponent(review[1]), body?.decision);
+    return sendJson(res, result.status, result.body);
+  }
+
   sendJson(res, 404, { detail: 'Not found' });
 });
 
-const wss = new WebSocketServer({ server, path: '/ws/events' });
+// ---------------------------------------------------------------------------
+// WebSockets
+// ---------------------------------------------------------------------------
+const wss = new WebSocketServer({ noServer: true });
+const manualWss = new WebSocketServer({ noServer: true });
+const manualClients = new Set();
+let manualAxes = { forward: 0, right: 0, up: 0, yaw: 0 };
+let controlEpoch = 0;
 
-wss.on('connection', (socket) => {
-  console.log(`client connected (${wss.clients.size} total)`);
-  // Contract rule: a newly connected browser gets the current state immediately.
-  if (latest) socket.send(JSON.stringify(latest));
-  socket.on('close', () => console.log(`client disconnected (${wss.clients.size} total)`));
+server.on('upgrade', (req, socket, head) => {
+  const { pathname } = new URL(req.url, 'http://localhost');
+  if (pathname === '/ws/events') {
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+  } else if (pathname === '/ws/manual-control') {
+    manualWss.handleUpgrade(req, socket, head, (ws) => manualWss.emit('connection', ws, req));
+  } else {
+    socket.destroy();
+  }
 });
 
+wss.on('connection', (socket) => {
+  console.log(`events client connected (${wss.clients.size} total)`);
+  // Contract rule: a newly connected browser gets the current state immediately.
+  if (latest) socket.send(JSON.stringify(latest));
+  if (execution) socket.send(JSON.stringify(missionFrame()));
+  socket.send(JSON.stringify(visionFrame()));
+  socket.on('close', () => console.log(`events client disconnected (${wss.clients.size} total)`));
+});
+
+function sendManualReady(socket) {
+  if (socket.readyState !== 1 || !execution) return;
+  controlEpoch += 1;
+  socket.send(
+    JSON.stringify({
+      type: 'manual_ready',
+      data: {
+        executionId: execution.executionId,
+        controlEpoch: `mock-epoch-${controlEpoch}`,
+        inputMaxAgeMs: 500,
+        watchdogMs: 350,
+        sendIntervalMs: 100,
+      },
+    }),
+  );
+  console.log(`manual_ready sent (epoch mock-epoch-${controlEpoch})`);
+}
+
+let lastLoggedAxes = '';
+
+manualWss.on('connection', (socket) => {
+  manualClients.add(socket);
+  console.log('manual-control client connected');
+  // Clearance only once the aircraft actually reports ready.
+  if (execution?.manualControlReady) sendManualReady(socket);
+
+  socket.on('message', (raw) => {
+    let message;
+    try {
+      message = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+    if (message?.type !== 'manual_input') return;
+    const d = message.data ?? {};
+    if (execution?.flightActivity !== 'MANUAL_CONTROL' || !execution.manualControlReady) return;
+    manualAxes = {
+      forward: Number(d.forward) || 0,
+      right: Number(d.right) || 0,
+      up: Number(d.up) || 0,
+      yaw: Number(d.yaw) || 0,
+    };
+    const signature = `${manualAxes.forward}${manualAxes.right}${manualAxes.up}${manualAxes.yaw}`;
+    if (signature !== lastLoggedAxes) {
+      lastLoggedAxes = signature;
+      console.log(
+        `manual input  forward=${manualAxes.forward} right=${manualAxes.right} ` +
+          `up=${manualAxes.up} yaw=${manualAxes.yaw}`,
+      );
+    }
+    socket.send(JSON.stringify({ type: 'manual_ack', data: { sequence: d.sequence, accepted: true } }));
+  });
+
+  socket.on('close', () => {
+    manualClients.delete(socket);
+    manualAxes = { forward: 0, right: 0, up: 0, yaw: 0 };
+    console.log('manual-control client disconnected');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Simulation tick
+// ---------------------------------------------------------------------------
 setInterval(() => {
-  step(1 / HZ);
-  if (stalled()) return;
-  const frame = JSON.stringify(latest);
-  for (const client of wss.clients) if (client.readyState === 1) client.send(frame);
+  const activity = execution?.flightActivity ?? null;
+  const state = execution?.missionState ?? null;
+
+  if (activity === 'MANUAL_CONTROL') {
+    // Drone-heading relative, same as the real contract. Diagonals are normalized,
+    // which is the backend's job in the real system and is done here for the same
+    // reason: so the aircraft does not fly faster sideways than forwards.
+    const { forward, right, up, yaw } = manualAxes;
+    headingDeg = (headingDeg + yaw * (20 / HZ) + 360) % 360;
+    const magnitude = Math.hypot(forward, right);
+    if (magnitude > 0) {
+      const speed = 2.0 / HZ;
+      const rad = (headingDeg * Math.PI) / 180;
+      const fx = Math.sin(rad), fy = Math.cos(rad);
+      pos.x += ((forward * fx + right * fy) / magnitude) * speed;
+      pos.y += ((forward * fy - right * fx) / magnitude) * speed;
+    }
+    manualAltitudeM = Math.min(40, Math.max(5, manualAltitudeM + up * (0.75 / HZ)));
+    publishTelemetry(manualAltitudeM, magnitude > 0 ? 2.0 : 0);
+  } else if (state === 'RUNNING' || activity === 'REVISITING') {
+    step(1 / HZ);
+    manualAltitudeM = ALT_M;
+  } else {
+    // Holding, returning, or nothing started: keep reporting, do not move.
+    publishTelemetry(manualAltitudeM);
+  }
+
+  if (stalled() || !latest) return;
+  broadcast(latest);
+
+  if (runningSinceMs !== null && nextCandidateAtMs !== null && candidates.length < 4 && Date.now() >= nextCandidateAtMs) {
+    nextCandidateAtMs = Date.now() + 14000;
+    publishCandidate();
+  }
 }, 1000 / HZ);
 
+setInterval(() => broadcast(visionFrame()), 2000);
+
 server.listen(PORT);
-console.log(`mock /ws/events on ws://localhost:${PORT}/ws/events at ${HZ} Hz`);
-console.log(`mock POST http://localhost:${PORT}/api/routes/preview`);
+console.log(`mock backend on http://localhost:${PORT}`);
+console.log(`  ws   /ws/events            telemetry, mission, vision, detections`);
+console.log(`  ws   /ws/manual-control    PHASE 2 manual flight`);
+console.log(`  http /api/routes/preview, /api/missions/*, /api/detections/*`);
+console.log(`  http /api/camera/stream.mjpg (placeholder imagery)`);
 if (FORCED_ERROR) console.log(`every preview will fail with ${FORCED_ERROR}`);
 if (STALL_EVERY_S) console.log(`stalling ${STALL_FOR_S}s every ${STALL_EVERY_S}s`);
 if (NULL_HEADING) console.log('heading reported as null');

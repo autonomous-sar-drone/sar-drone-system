@@ -72,6 +72,39 @@ export function activityLabel(
   }
 }
 
+/**
+ * The line under the buttons. Returns null where the lifecycle copy is still right.
+ *
+ * Needed because the PAUSED copy ("Holding position. Resume to carry on from the
+ * next waypoint.") is true of an operator pause and false of everything else PAUSED
+ * now covers. Telling someone flying the aircraft by hand that it is holding
+ * position is exactly the kind of stale reassurance this console is supposed to
+ * avoid.
+ */
+export function activityDetail(
+  state: MissionState,
+  activity: FlightActivity | null,
+  holdReason: HoldReason | null,
+): string | null {
+  if (state !== 'PAUSED') return null;
+  switch (activity) {
+    case 'MANUAL_CONTROL':
+      return 'You are flying. Give controls back to hold position.';
+    case 'HOLDING':
+      return holdReason === 'REVISIT_ARRIVAL'
+        ? 'At the stored viewpoint. Resume to carry on from the next waypoint.'
+        : null;
+    case 'PREPARING_REJOIN':
+      return 'Lining up to rejoin the search route.';
+    case 'REJOINING':
+      return 'Flying back to the search route.';
+    case 'REVISITING':
+      return 'Flying to the viewpoint this sighting was captured from.';
+    default:
+      return null;
+  }
+}
+
 export function missionActions(
   mission: MissionUpdateData | null,
   revisitNumber: number | null = null,
@@ -85,7 +118,7 @@ export function missionActions(
 
   const base: MissionActions = {
     label: activityLabel(state, activity, holdReason, revisitNumber) ?? copy.label,
-    detail: copy.detail,
+    detail: activityDetail(state, activity, holdReason) ?? copy.detail,
     pause: no('The search is not running.'),
     resumeSearch: no('The search is not paused.'),
     // Backend Stop accepts RUNNING and PAUSED only; INTERRUPTED has already landed.

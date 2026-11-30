@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { activityLabel, missionActions } from './missionActions';
+import { activityDetail, activityLabel, missionActions } from './missionActions';
 import type {
   FlightActivity,
   HoldReason,
@@ -59,6 +59,47 @@ describe('activityLabel', () => {
     expect(activityLabel('PREFLIGHT_CHECK', null, null, null)).toBeNull();
     expect(activityLabel('INTERRUPTED', null, null, null)).toBeNull();
     expect(activityLabel('COMPLETED', null, null, null)).toBeNull();
+  });
+});
+
+describe('activityDetail', () => {
+  it('stops claiming the aircraft is holding when the operator is flying it', () => {
+    // The PAUSED lifecycle copy says "Holding position. Resume to carry on from the
+    // next waypoint." That is false during manual flight, during a rejoin, and
+    // during a revisit, and it is the kind of stale reassurance that matters here.
+    expect(activityDetail('PAUSED', 'MANUAL_CONTROL', null)).toBe(
+      'You are flying. Give controls back to hold position.',
+    );
+    expect(activityDetail('PAUSED', 'REVISITING', null)).toBe(
+      'Flying to the viewpoint this sighting was captured from.',
+    );
+    expect(activityDetail('PAUSED', 'REJOINING', null)).toBe('Flying back to the search route.');
+    expect(activityDetail('PAUSED', 'PREPARING_REJOIN', null)).toBe(
+      'Lining up to rejoin the search route.',
+    );
+  });
+
+  it('distinguishes a viewpoint hold from an operator pause', () => {
+    expect(activityDetail('PAUSED', 'HOLDING', 'REVISIT_ARRIVAL')).toBe(
+      'At the stored viewpoint. Resume to carry on from the next waypoint.',
+    );
+    expect(activityDetail('PAUSED', 'HOLDING', 'OPERATOR_PAUSE')).toBeNull();
+  });
+
+  it('leaves every other state to the existing lifecycle copy', () => {
+    expect(activityDetail('RUNNING', 'SEARCHING', null)).toBeNull();
+    expect(activityDetail('RETURNING_HOME', null, null)).toBeNull();
+    expect(activityDetail('COMPLETED', null, null)).toBeNull();
+  });
+
+  it('is what missionActions reports as the detail line', () => {
+    expect(missionActions(mission('PAUSED', 'MANUAL_CONTROL')).detail).toBe(
+      'You are flying. Give controls back to hold position.',
+    );
+    // Unchanged where no activity applies.
+    expect(missionActions(mission('PAUSED')).detail).toBe(
+      missionActions(mission('PAUSED', 'HOLDING', { holdReason: 'OPERATOR_PAUSE' })).detail,
+    );
   });
 });
 
