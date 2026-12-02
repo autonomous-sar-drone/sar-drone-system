@@ -157,25 +157,31 @@ def test_zero_segment_route():
 
 
 @pytest.mark.asyncio
-async def test_pause_recovery_that_advances_past_departure_does_not_credit_bypassed_leg():
+async def test_pause_recovery_returns_to_original_leg_instead_of_advancing():
     grid, hub, vehicle, service, plan, execution = await create_running()
     try:
         targets = endpoints(service)
         total = len(targets) - 1
         await arrive(hub, execution, targets[0], 0, 3)
         assert execution.route_progress == RouteProgress((), 0, total)
+        # Fresh sample after the first leg was dispatched; pause before the
+        # monitor needs to consume it. The departure must not be lost.
+        await hub.publish(sample(4, targets[0].latitude_deg, targets[0].longitude_deg,
+                                 targets[0].altitude_m))
         await service.pause(execution.execution_id)
+        anchor = service._route_departure_anchor
+        assert anchor is not None
         assert execution.route_progress == RouteProgress((), None, total)
         await service.resume(execution.execution_id)
         assert execution.route_progress == RouteProgress((), None, total)
-        # Existing Pause/Resume recovery returns to the next internal target,
-        # here 5 m ahead of the last actual autonomous position.
-        await _finish_rejoin(hub, service, execution, 4)
+        assert service._recovery_commands[-1].latitude_deg == anchor.position.latitude_deg
+        assert service._recovery_commands[-1].longitude_deg == anchor.position.longitude_deg
+        await _finish_rejoin(hub, service, execution, 5)
         assert execution.route_progress == RouteProgress((), 0, total)
         await arrive(hub, execution, targets[1], 1, 15)
-        assert execution.route_progress == RouteProgress((), 1, total)
+        assert execution.route_progress == RouteProgress((0,), 1, total)
         await arrive(hub, execution, targets[2], 2, 16)
-        assert execution.route_progress == RouteProgress((1,), 2, total)
+        assert execution.route_progress == RouteProgress((0, 1), 2, total)
     finally:
         await service.shutdown()
 
@@ -193,5 +199,69 @@ async def test_route_progress_clears_active_leg_after_guidance_failure():
         await hub.publish(sample(5, targets[1].latitude_deg, targets[1].longitude_deg, targets[1].altitude_m))
         await wait_until(lambda: service.background_execution_error is not None)
         assert execution.route_progress == RouteProgress((0,), None, total)
+    finally:
+        await service.shutdown()
+
+
+def test_recovery_arrival_tolerance_does_not_make_a_valid_leg_look_skipped():
+    grid = terrain_grid()
+    points = tuple(Waypoint(*grid.local_to_geo(n, 0), 19) for n in (0, 20))
+    tracker = RouteProgressTracker(points, 3)
+    def position(n):
+        return sample(n, *grid.local_to_geo(n, 0), 19)
+    tracker.reached(0, position(0))
+    tracker.observe(position(5), 1)
+    tracker.suspend()
+    tracker.observe(position(8.8), 1, rejoin_target=Waypoint(*grid.local_to_geo(7.5, 0), 19))
+    tracker.reached(1, position(20))
+    assert tracker.snapshot(2, False) == RouteProgress((0,), None, 1)
+
+
+def test_confirmed_recovery_target_that_bypasses_search_still_does_not_count():
+    grid = terrain_grid()
+    points = tuple(Waypoint(*grid.local_to_geo(n, 0), 19) for n in (0, 20))
+    tracker = RouteProgressTracker(points, 3)
+    tracker.reached(0, sample(1, *grid.local_to_geo(0, 0), 19))
+    tracker.observe(sample(2, *grid.local_to_geo(5, 0), 19), 1)
+    tracker.suspend()
+    tracker.observe(sample(3, *grid.local_to_geo(8, 0), 19), 1,
+                    rejoin_target=Waypoint(*grid.local_to_geo(9, 0), 19))
+    tracker.reached(1, sample(4, *grid.local_to_geo(20, 0), 19))
+    assert tracker.snapshot(2, False) == RouteProgress((), None, 1)
+
+
+@pytest.mark.asyncio
+async def test_pause_manual_revisit_preserves_original_leg_even_after_hold_drift():
+    grid, hub, vehicle, service, plan, execution = await create_running()
+    try:
+        targets = endpoints(service)
+        await arrive(hub, execution, targets[0], 0, 3)
+        start = grid.geo_to_local(targets[0].latitude_deg, targets[0].longitude_deg)
+        end = grid.geo_to_local(targets[1].latitude_deg, targets[1].longitude_deg)
+        def along(fraction):
+            return grid.local_to_geo(*(a + (b-a)*fraction for a,b in zip(start,end)))
+        departure = along(0.2)
+        await hub.publish(sample(4, *departure, targets[0].altitude_m))
+        await service.pause(execution.execution_id)
+        anchor = service._route_departure_anchor
+        assert anchor is not None
+        assert (anchor.position.latitude_deg, anchor.position.longitude_deg) == departure
+        # The vehicle is now holding farther along the same leg. Do not replace
+        # the original autonomous departure with this or the later diversion.
+        await hub.publish(sample(5, *along(0.8), targets[1].altitude_m))
+        await service.take_controls(execution.execution_id)
+        assert service._route_departure_anchor is anchor
+        await service.give_controls(execution.execution_id)
+        store = CandidateStore('s')
+        service._candidate_store = store
+        record = candidate(store, execution.execution_id, grid, *start, targets[0].altitude_m)
+        await service.revisit(execution.execution_id, record.candidate_id)
+        await run_to_arrival(hub, service, execution, start_seq=6)
+        assert service._route_departure_anchor is anchor
+        assert execution.route_progress.completed_segment_indices == ()
+        await service.resume(execution.execution_id)
+        await _finish_rejoin(hub, service, execution, 20)
+        await arrive(hub, execution, targets[1], 1, 30)
+        assert execution.route_progress.completed_segment_indices == (0,)
     finally:
         await service.shutdown()

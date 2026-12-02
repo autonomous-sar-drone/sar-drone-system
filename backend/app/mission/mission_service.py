@@ -616,6 +616,7 @@ class MissionService:
                     raise self._terrain_error(exc) from exc
                 raise
             if anchor is not None:
+                self._record_search_departure(execution, sample)
                 self._route_departure_anchor = anchor
             execution.flight_activity = FlightActivity.REVISITING
             execution.hold_reason = None
@@ -702,6 +703,7 @@ class MissionService:
             await self._call_vehicle(vehicle.hold())
             self._clear_revisit_locked()
             if departure is not None:
+                self._record_search_departure(execution, sample)
                 self._route_departure_anchor = departure
             self._last_guidance_target = None
             self._last_guidance_sent_at = None
@@ -951,6 +953,15 @@ class MissionService:
             except MissionExecutionError:
                 logger.exception("Manual socket closed but BRAKE could not be confirmed")
 
+    def _record_search_departure(self, execution: MissionExecution, sample: TelemetrySample) -> None:
+        # The command handler can have a newer search sample than the monitor.
+        # Never move this accounting position while holding or relocating.
+        if (self._route_progress is not None and execution.state == MissionState.RUNNING
+                and execution.flight_activity == FlightActivity.SEARCHING
+                and not self._recovery_commands and not self._resuming_to_checkpoint
+                and self._background_execution_error is None):
+            self._route_progress.observe(sample, len(execution.completed_targets))
+
     async def pause(self, execution_id: str) -> MissionExecution:
         async with self._action_lock:
             execution = self._require_current_execution(execution_id)
@@ -960,8 +971,35 @@ class MissionService:
 
             vehicle = self._require_ready_vehicle()
 
+            # Preserve the departure before braking on a real search leg.
+            # Later manual/revisit commands must not replace it with a drifted
+            # hold position, and plain Resume must not bypass part of the leg.
+            departure = None
+            sample = None
+            if (self._terrain_grid is not None and self._route_departure_anchor is None
+                    and execution.flight_activity == FlightActivity.SEARCHING
+                    and execution.completed_targets and execution.active_target is not None
+                    and not self._recovery_commands and not self._resuming_to_checkpoint
+                    and self._background_execution_error is None):
+                sample = await self._latest_navigation_sample()
+                if sample is not None:
+                    try:
+                        self._terrain_grid.height_geo(sample.latitude_deg, sample.longitude_deg)
+                        departure = RouteDepartureAnchor(
+                            position=Waypoint(sample.latitude_deg, sample.longitude_deg,
+                                              sample.relative_altitude_m, AltitudeReference.HOME_RELATIVE),
+                            unfinished_target=execution.active_target,
+                            completed_count=len(execution.completed_targets),
+                        )
+                    except ValueError:
+                        # Pause remains available even if position cannot be used.
+                        pass
+
             # BRAKE has to be confirmed before the mission becomes PAUSED
             await self._call_vehicle(vehicle.hold())
+            if departure is not None and sample is not None:
+                self._record_search_departure(execution, sample)
+                self._route_departure_anchor = departure
             self._last_guidance_target = None
             self._last_guidance_sent_at = None
             execution.flight_activity = FlightActivity.HOLDING
@@ -1974,6 +2012,7 @@ class MissionService:
                     self._active_target_sent_at_utc = datetime.now(timezone.utc)
                     await self._guide_recovery(vehicle, sample, force=True)
                 else:
+                    rejoin_target = self._recovery_commands[end]
                     self._recovery_commands = ()
                     self._recovery_index = 0
                     self._recovery_segment_ends = ()
@@ -1989,7 +2028,8 @@ class MissionService:
                     self._last_guidance_sent_at = None
                     await self._guide_search(execution, sample, vehicle, force=True)
                     if self._route_progress is not None:
-                        self._route_progress.observe(sample, len(execution.completed_targets))
+                        self._route_progress.observe(sample, len(execution.completed_targets),
+                                                     rejoin_target=rejoin_target)
                     execution.flight_activity = FlightActivity.SEARCHING
                     execution.active_target = plan.route.waypoints[
                         self._navigation_commands[self._navigation_index].visible_index
