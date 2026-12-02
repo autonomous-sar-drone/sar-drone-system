@@ -144,26 +144,46 @@ describe('availability table', () => {
     expect(a.revisit.available).toBe(true);
   });
 
-  it('PAUSED + HOLDING at a viewpoint offers resume, take and stop but not another revisit', () => {
+  it('PAUSED + HOLDING at a viewpoint allows another revisit as well as resume, take and stop', () => {
     const a = missionActions(hold('REVISIT_ARRIVAL'));
     expect(a.label).toBe('Holding at viewpoint');
     expect(a.resumeSearch.available).toBe(true);
     expect(a.takeControls.available).toBe(true);
     expect(a.stop.available).toBe(true);
-    expect(a.revisit.available).toBe(false);
-    expect(a.revisit.reason).toBe('Already at a viewpoint.');
+    expect(a.revisit.available).toBe(true);
+    expect(a.revisit.reason).toBeNull();
   });
 
-  it('PAUSED + PREPARING_REJOIN allows a takeover only when the backend says so', () => {
+  it('PAUSED + PREPARING_REJOIN blocks takeover even with a stale manual ready flag', () => {
     const blocked = missionActions(mission('PAUSED', 'PREPARING_REJOIN'));
     expect(blocked.takeControls.available).toBe(false);
-    expect(blocked.takeControls.reason).toBe('The aircraft is not ready to hand over control.');
+    expect(blocked.takeControls.reason).toMatch(/preparing to rejoin/);
     expect(blocked.stop.available).toBe(true);
 
-    const allowed = missionActions(
+    const staleReady = missionActions(
       mission('PAUSED', 'PREPARING_REJOIN', { manualControlReady: true }),
     );
-    expect(allowed.takeControls.available).toBe(true);
+    expect(staleReady.takeControls.available).toBe(false);
+  });
+
+  it('explains why revisits are unavailable during manual flight and relocations', () => {
+    expect(missionActions(mission('PAUSED', 'MANUAL_CONTROL')).revisit.reason)
+      .toBe('Give controls back before revisiting a detection.');
+    for (const activity of ['PREPARING_REJOIN', 'REJOINING'] as const) {
+      expect(missionActions(mission('PAUSED', activity)).revisit.reason).toMatch(/rejoin the search route/);
+    }
+    expect(missionActions(mission('PAUSED', 'REVISITING')).revisit.reason).toMatch(/current revisit/);
+  });
+
+  it('RUNNING + REJOINING describes relocation without claiming search has resumed', () => {
+    const a = missionActions(mission('RUNNING', 'REJOINING'));
+    expect(a.label).toBe('Rejoining search route');
+    expect(a.detail).toBe('Flying back to the search route.');
+    expect(a.revisit.available).toBe(false);
+    expect(a.revisit.reason).toMatch(/rejoin the search route/);
+    expect(a.takeControls.available).toBe(false);
+    expect(a.pause.available).toBe(false);
+    expect(a.stop.available).toBe(true);
   });
 
   it('PAUSED + REJOINING offers stop and take', () => {
@@ -218,6 +238,28 @@ describe('availability table', () => {
     expect(missionActions(mission('RETURNING_HOME')).stop.available).toBe(false);
   });
 
+  it('explains inactive missions without mistaking missing activity for an outdated system', () => {
+    for (const state of ['IDLE', 'PLANNING', 'INTERRUPTED', 'COMPLETED'] as const) {
+      for (const activity of [null, 'SEARCHING'] as const) {
+        const a = missionActions(mission(state, activity));
+        expect(a.revisit).toEqual({ available: false, reason: 'Revisiting is only available during an active mission.' });
+        expect(a.takeControls).toEqual({ available: false, reason: 'Manual control is only available during an active mission.' });
+      }
+    }
+  });
+
+  it('keeps revisits available during normal search and holds, with no disabled reason', () => {
+    for (const m of [mission('RUNNING', 'SEARCHING'), hold('OPERATOR_PAUSE'), hold('REVISIT_ARRIVAL')]) {
+      expect(missionActions(m).revisit).toEqual({ available: true, reason: null });
+    }
+    for (const state of ['RUNNING', 'PAUSED'] as const) {
+      expect(missionActions(mission(state)).revisit).toEqual({ available: false, reason: 'Waiting for aircraft flight status.' });
+    }
+    for (const state of ['PREFLIGHT_CHECK', 'RETURNING_HOME'] as const) {
+      expect(missionActions(mission(state)).revisit.reason).toMatch(/taking off or returning home/);
+    }
+  });
+
   it('gives a reason on every action it disables', () => {
     const a = missionActions(mission('RETURNING_HOME'));
     for (const action of [a.pause, a.resumeSearch, a.stop, a.takeControls, a.giveControls, a.cancelRevisit, a.revisit]) {
@@ -238,9 +280,9 @@ describe('a backend without the Phase 2 fields', () => {
   it('offers none of the Phase 2 actions, and says why', () => {
     const a = missionActions(mission('RUNNING'));
     expect(a.takeControls.available).toBe(false);
-    expect(a.takeControls.reason).toBe('Needs the updated backend.');
+    expect(a.takeControls.reason).toBe('Waiting for aircraft flight status.');
     expect(a.revisit.available).toBe(false);
-    expect(a.revisit.reason).toBe('Needs the updated backend.');
+    expect(a.revisit.reason).toBe('Waiting for aircraft flight status.');
     expect(a.manualActive).toBe(false);
   });
 

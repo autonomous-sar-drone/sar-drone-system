@@ -72,7 +72,8 @@ function blocked(action: ActionState, reason: string): ActionState {
 /**
  * Apply the gate to the mission action table.
  *
- * Only the four actions that authorize terrain-dependent flight are touched.
+ * Only the terrain-dependent actions in this table are touched. Launch and
+ * interrupted continuation use the separate canCommence check.
  * Stop, giving the controls back and cancelling a revisit are deliberately absent
  * from this list: each is a way out, not a way further in.
  */

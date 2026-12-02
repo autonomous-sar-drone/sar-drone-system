@@ -156,11 +156,46 @@ describe('search area and route preview flow', () => {
     expect(map()).toHaveAttribute('data-mode', 'locked');
     expect(controls().getByRole('button', { name: 'Commence mission' })).toBeEnabled();
     expect(screen.getByText('2 waypoints, 616 m')).toBeInTheDocument();
+    expect(screen.getByText('25 m above ground')).toBeInTheDocument();
 
     click('Edit search area');
     expect(map()).toHaveAttribute('data-route-waypoints', '0');
     expect(map()).toHaveAttribute('data-mode', 'editing');
     expect(controls().queryByRole('button', { name: 'Commence mission' })).toBeNull();
+  });
+
+  it('allows planning but gates Commence until terrain is ready', async () => {
+    const fetchMock = mockFetch(200, plan);
+    events = { ...events, terrain: null };
+    const view = render(<App />);
+    await drawClosedSquare();
+    await act(async () => fireEvent.click(controls().getByRole('button', { name: 'Generate mission plan' })));
+    const commence = () => controls().getByRole('button', { name: 'Commence mission' });
+    expect(commence()).toBeDisabled();
+    expect(commence()).toHaveAttribute('title', 'Waiting for terrain data.');
+    fireEvent.click(commence());
+    expect(fetchMock.mock.calls.some(([url]) => url === '/api/missions/commence')).toBe(false);
+    events = { ...events, terrain: { state: 'PREPARING', message: null } };
+    view.rerender(<App />);
+    expect(commence()).toBeDisabled();
+    events = { ...events, terrain: { state: 'READY', message: null } };
+    view.rerender(<App />);
+    expect(commence()).toBeEnabled();
+  });
+
+  it('gates Continue search until terrain is ready', () => {
+    events = { ...events, mission: missionUpdate('INTERRUPTED'), terrain: null };
+    const view = render(<App />);
+    const resume = () => controls().getByRole('button', { name: 'Continue search' });
+    expect(resume()).toBeDisabled();
+    expect(resume()).toHaveAttribute('title', 'Waiting for terrain data.');
+    events = { ...events, terrain: { state: 'UNAVAILABLE', message: 'No terrain here.' } };
+    view.rerender(<App />);
+    expect(resume()).toBeDisabled();
+    expect(resume()).toHaveAttribute('title', 'No terrain here.');
+    events = { ...events, terrain: { state: 'READY', message: null } };
+    view.rerender(<App />);
+    expect(resume()).toBeEnabled();
   });
 
   it('blocks generation when a drag makes edges cross', async () => {
@@ -251,6 +286,29 @@ describe('live mission controls', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('lost track of the mission');
     // A runtime error is the aircraft's problem, not a dismissible notice.
     expect(within(screen.getByRole('alert')).queryByRole('button', { name: 'Dismiss' })).toBeNull();
+  });
+
+  it('shows the historical viewpoint rather than the search target during revisit', () => {
+    events = { ...events, mission: missionUpdate('PAUSED', {
+      flightActivity: 'REVISITING',
+      activeTarget: { latitudeDeg: 30.2291, longitudeDeg: -97.7555,
+        altitudeM: 25, altitudeReference: 'HOME_RELATIVE' },
+    }) };
+    render(<App />);
+    expect(screen.getByText('Historical camera viewpoint')).toBeInTheDocument();
+    expect(screen.queryByText('Flying to')).toBeNull();
+  });
+
+  it('shows the original search route during rejoining', () => {
+    events = { ...events, mission: missionUpdate('RUNNING', {
+      flightActivity: 'REJOINING',
+      activeTarget: { latitudeDeg: 30.2291, longitudeDeg: -97.7555,
+        altitudeM: 25, altitudeReference: 'HOME_RELATIVE' },
+    }) };
+    render(<App />);
+    expect(screen.getByText('Rejoining search route')).toBeInTheDocument();
+    expect(screen.getByText('Original search route')).toBeInTheDocument();
+    expect(screen.queryByText('Flying to')).toBeNull();
   });
 
   it('names the waypoint the drone is flying to', () => {
@@ -474,7 +532,7 @@ describe('manual control and revisit in the action row', () => {
 
     const take = controls().getByRole('button', { name: 'Take controls' });
     expect(take).toBeDisabled();
-    expect(take).toHaveAttribute('title', 'Needs the updated backend.');
+    expect(take).toHaveAttribute('title', 'Waiting for aircraft flight status.');
     // The existing controls are untouched.
     expect(controls().getByRole('button', { name: 'Pause' })).toBeEnabled();
     expect(controls().getByRole('button', { name: 'Stop and return home' })).toBeEnabled();

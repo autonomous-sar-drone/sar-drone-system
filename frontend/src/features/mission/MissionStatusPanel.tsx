@@ -79,11 +79,16 @@ export function MissionStatusPanel({
   if (mission?.holdReason) {
     rows.push(['Holding because', HOLD_REASON_COPY[mission.holdReason]]);
   }
-  if (mission?.activeTarget) {
+  if (mission?.flightActivity === 'REVISITING') {
+    rows.push(['Current destination', revisitNumber === null
+      ? 'Historical camera viewpoint' : `Historical viewpoint for detection #${revisitNumber}`]);
+  } else if (mission?.flightActivity === 'REJOINING' || mission?.flightActivity === 'PREPARING_REJOIN') {
+    rows.push(['Current destination', 'Original search route']);
+  } else if (mission?.activeTarget && (mission.missionState === 'RUNNING' || mission.missionState === 'PAUSED')) {
     const t = mission.activeTarget;
     rows.push([
-      'Flying to',
-      `${t.latitudeDeg.toFixed(5)}, ${t.longitudeDeg.toFixed(5)} at ${t.altitudeM.toFixed(0)} m`,
+      mission.missionState === 'RUNNING' ? 'Flying to' : 'Next search waypoint',
+      `${t.latitudeDeg.toFixed(5)}, ${t.longitudeDeg.toFixed(5)}`,
     ]);
   }
   // PHASE 3. The percentage the backend measured, shown only while it belongs to
@@ -92,20 +97,20 @@ export function MissionStatusPanel({
     coverage === null ? null : visiblePercent(coverage.state, planning.plan?.planId ?? null);
   rows.push(['Coverage', formatPercent(shownPercent)]);
 
+  const legs = progressSummary(mission?.routeProgress ?? null);
+  if (legs !== null) rows.push(['Route progress', legs]);
+
   // Coverage can be frozen while the overlay still shows real history, so a
   // stalled percentage reads as deliberate rather than as a stuck console.
   if (coverage !== null && !coverage.state.accumulating && !isEmpty(coverage.state)) {
     rows.push(['Coverage status', 'Paused']);
   }
 
-  const legs = progressSummary(mission?.routeProgress ?? null);
-  if (legs !== null) rows.push(['Route progress', legs]);
-
   if (planning.plan) {
     const { metrics, planningUsed } = planning.plan;
     rows.push(
       ['Distance to start', formatMeters(metrics.distanceToStartM)],
-      ['Search altitude', `${planningUsed.searchAltitudeM} m above takeoff`],
+      ['Search altitude', `${planningUsed.searchAltitudeM} m above ground`],
       ['Lane spacing', `${planningUsed.laneSpacingM} m`],
     );
   }

@@ -12,7 +12,7 @@ import {
 } from '../planning/planningState';
 import { ManualFlightLegend } from './ManualFlightLegend';
 import type { ActionState, MissionActions } from './missionActions';
-import { hasTerrainMessage, type TerrainGate } from './terrainGate';
+import { canCommence as canAuthorizeFlight, hasTerrainMessage, type TerrainGate } from './terrainGate';
 import { MISSION_STATE_COPY, isLive, missionErrorMessage } from './missionCopy';
 import type { ManualFlightState } from './useManualFlightInput';
 import type { MissionCommands } from './useMissionCommands';
@@ -31,9 +31,9 @@ interface Props {
   manual: ManualFlightState;
   /**
    * PHASE 3. Terrain readiness. The action table is already gated by the time it
-   * gets here; this is only for the banner, which appears on a genuine failure.
+   * gets here; launch and interrupted continuation are gated here as well.
    */
-  terrainGate?: TerrainGate;
+  terrainGate: TerrainGate;
 }
 
 const ISSUE_COPY = {
@@ -107,6 +107,7 @@ export function MissionControls({
   const commandError = commands.state.error ? missionErrorMessage(commands.state.error) : null;
   const runtimeError = mission?.runtimeError ? missionErrorMessage(mission.runtimeError) : null;
   const busy = commands.state.pending;
+  const flightAuthorization = canAuthorizeFlight(gate);
 
   let buttons: React.ReactNode;
   let note: string | null = null;
@@ -198,7 +199,9 @@ export function MissionControls({
         <button
           type="button"
           className="btn btn--primary"
-          disabled={busy !== null}
+          disabled={!flightAuthorization.available || busy !== null}
+          title={flightAuthorization.reason ?? undefined}
+          aria-description={flightAuthorization.reason ?? undefined}
           aria-busy={busy === 'continue'}
           onClick={() => commands.resumeInterrupted(id)}
         >
@@ -271,7 +274,9 @@ export function MissionControls({
         <button
           type="button"
           className="btn btn--primary"
-          disabled={!canCommence(planning) || busy !== null}
+          disabled={!canCommence(planning) || !flightAuthorization.available || busy !== null}
+          title={flightAuthorization.reason ?? undefined}
+          aria-description={flightAuthorization.reason ?? undefined}
           aria-busy={busy === 'commence'}
           onClick={() => commands.commence(planId)}
         >
@@ -307,7 +312,7 @@ export function MissionControls({
       {/* PHASE 3. Only on a genuine terrain failure. Preparing and ready stay
           silent, because a permanent status badge nobody can act on is noise and
           the gating has already removed the controls it affects. */}
-      {gate !== undefined && hasTerrainMessage(gate) && (
+      {hasTerrainMessage(gate) && (
         <p className="controls__terrain" role="alert">
           {gate.message}
         </p>

@@ -164,31 +164,42 @@ describe('applying socket updates', () => {
 });
 
 describe('a delayed snapshot', () => {
-  it('cannot replace newer state that arrived while it was in flight', async () => {
-    // A GET started before an update can land after it. Applying it then would
-    // roll the overlay back to ground the aircraft has already moved past.
+  it('does not treat the first delta as complete history when the initial GET is slow', async () => {
     let release: (value: unknown) => void = () => {};
-    const pending = new Promise((resolve) => {
-      release = resolve;
-    });
-    fetchMock.mockReturnValue(
-      pending.then(() => ({
-        ok: true,
-        status: 200,
-        json: async () => snapshotBody({ revision: 1, tiles: [] }),
-      }) as unknown as Response),
-    );
+    const pending = new Promise((resolve) => { release = resolve; });
+    fetchMock.mockReturnValueOnce(pending.then(() => ({
+      ok: true, status: 200,
+      json: async () => snapshotBody({ revision: 10 }),
+    }) as unknown as Response));
+    respondWith(200, snapshotBody({ revision: 11, tiles: [
+      { tileRow: 0, tileCol: 0, cornersLonLat: CORNERS, observedBitmap: bitmapOf([1, 2, 3, 4]) },
+    ] }));
 
     const view = render(<Harness data={null} />);
-    view.rerender(<Harness data={update({ revision: 99 })} />);
-    await waitFor(() => expect(revision()).toBe(99));
+    view.rerender(<Harness data={update()} />);
+    await waitFor(() => expect(revision()).toBe(11));
+    expect(cells()).toBe(4);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
 
-    await act(async () => {
-      release(null);
-      await pending;
-    });
-    expect(revision()).toBe(99);
-    expect(cells()).toBe(1);
+    await act(async () => { release(null); await pending; });
+    expect(revision()).toBe(11);
+    expect(cells()).toBe(4);
+  });
+
+  it('keeps newer complete state when a reconnect snapshot arrives late', async () => {
+    const view = render(<Harness data={null} />);
+    await waitFor(() => expect(cells()).toBe(3));
+    let release: (value: unknown) => void = () => {};
+    const pending = new Promise((resolve) => { release = resolve; });
+    fetchMock.mockReturnValueOnce(pending.then(() => ({
+      ok: true, status: 200, json: async () => snapshotBody(),
+    }) as unknown as Response));
+    view.rerender(<Harness data={null} reconnectGeneration={1} />);
+    view.rerender(<Harness data={update()} reconnectGeneration={1} />);
+    await waitFor(() => expect(revision()).toBe(11));
+    await act(async () => { release(null); await pending; });
+    expect(revision()).toBe(11);
+    expect(cells()).toBe(4);
   });
 });
 
@@ -205,6 +216,23 @@ describe('clearing', () => {
       '/api/coverage/clear',
       expect.objectContaining({ method: 'POST' }),
     );
+  });
+
+  it('ignores a delayed clear response from a retired backend session', async () => {
+    const view = render(<Harness data={null} />);
+    await waitFor(() => expect(cells()).toBe(3));
+    let release: (value: unknown) => void = () => {};
+    const pending = new Promise((resolve) => { release = resolve; });
+    fetchMock.mockReturnValueOnce(pending.then(() => ({
+      ok: true, status: 200, json: async () => snapshotBody({ revision: 11, tiles: [] }),
+    }) as unknown as Response));
+    act(() => screen.getByRole('button', { name: 'Clear' }).click());
+    respondWith(200, snapshotBody({ sessionId: 'run-2', revision: 1 }));
+    view.rerender(<Harness data={update({ sessionId: 'run-2', revision: 1 })} />);
+    await waitFor(() => expect(revision()).toBe(1));
+    await act(async () => { release(null); await pending; });
+    expect(revision()).toBe(1);
+    expect(cells()).toBe(3);
   });
 
   it('leaves the history intact when the backend refuses', async () => {

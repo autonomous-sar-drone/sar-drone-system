@@ -117,6 +117,16 @@
   font-size: 0.875rem;
 }
 
+/* Mission details grow during manual control and revisit. Keep the header and
+ * controls visible, and make every status row accessible on smaller screens. */
+.dashboard > [style*='grid-area: mission'] .panel__body {
+  overflow-y: auto;
+}
+
+.dashboard > [style*='grid-area: mission'] .status-list__row {
+  padding-block: 0.35rem;
+}
+
 .status-list {
   padding: 0.25rem 1rem 0.75rem;
 }

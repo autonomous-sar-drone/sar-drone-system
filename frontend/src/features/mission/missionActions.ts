@@ -36,7 +36,7 @@ export interface MissionActions {
   manualActive: boolean;
 }
 
-const NO_PHASE_2 = 'Needs the updated backend.';
+const WAITING_FOR_ACTIVITY = 'Waiting for aircraft flight status.';
 const BUSY_LIFECYCLE = 'Not available while the aircraft is taking off or returning home.';
 
 /**
@@ -51,6 +51,7 @@ export function activityLabel(
   revisitNumber: number | null,
 ): string | null {
   if (state === 'RUNNING' && activity === 'SEARCHING') return 'Searching';
+  if (state === 'RUNNING' && activity === 'REJOINING') return 'Rejoining search route';
   if (state !== 'PAUSED') return null;
   switch (activity) {
     case 'MANUAL_CONTROL':
@@ -89,6 +90,7 @@ export function activityDetail(
   activity: FlightActivity | null,
   holdReason: HoldReason | null,
 ): string | null {
+  if (state === 'RUNNING' && activity === 'REJOINING') return 'Flying back to the search route.';
   if (state !== 'PAUSED') return null;
   switch (activity) {
     case 'MANUAL_CONTROL':
@@ -124,6 +126,11 @@ export function missionActions(
   const holdReason = mission?.holdReason ?? null;
   const copy = MISSION_STATE_COPY[state];
   const phase2 = activity !== null;
+  const activeMission = state === 'RUNNING' || state === 'PAUSED';
+  const takingOffOrReturning = state === 'PREFLIGHT_CHECK' || state === 'RETURNING_HOME';
+  const unavailableReason = takingOffOrReturning
+    ? BUSY_LIFECYCLE
+    : !phase2 ? WAITING_FOR_ACTIVITY : 'Not available during the current flight activity.';
   const manualActive = state === 'PAUSED' && activity === 'MANUAL_CONTROL';
 
   const base: MissionActions = {
@@ -133,10 +140,12 @@ export function missionActions(
     resumeSearch: no('The search is not paused.'),
     // Backend Stop accepts RUNNING and PAUSED only; INTERRUPTED has already landed.
     stop: state === 'RUNNING' || state === 'PAUSED' ? YES : no('There is nothing to stop.'),
-    takeControls: no(phase2 ? BUSY_LIFECYCLE : NO_PHASE_2),
+    takeControls: no(activeMission || takingOffOrReturning
+      ? unavailableReason : 'Manual control is only available during an active mission.'),
     giveControls: no('Manual control is not active.'),
     cancelRevisit: no('No revisit is in progress.'),
-    revisit: no(phase2 ? BUSY_LIFECYCLE : NO_PHASE_2),
+    revisit: no(activeMission || takingOffOrReturning
+      ? unavailableReason : 'Revisiting is only available during an active mission.'),
     manualActive,
   };
 
@@ -155,6 +164,14 @@ export function missionActions(
     return base;
   }
 
+  if (state === 'RUNNING' && activity === 'REJOINING') {
+    // Resume publishes RUNNING + REJOINING until the original route is reached.
+    base.revisit = no('Wait for the aircraft to rejoin the search route.');
+    base.takeControls = no('Wait for the aircraft to rejoin the search route.');
+    base.pause = no('Wait for the aircraft to rejoin the search route.');
+    return base;
+  }
+
   if (state === 'PAUSED') {
     switch (activity) {
       case 'MANUAL_CONTROL':
@@ -164,29 +181,30 @@ export function missionActions(
         base.giveControls = YES;
         base.takeControls = no('You already have control.');
         base.resumeSearch = no('Give control back before resuming the search.');
+        base.revisit = no('Give controls back before revisiting a detection.');
         break;
       case 'HOLDING':
         base.resumeSearch = YES;
         base.takeControls = YES;
-        // A viewpoint hold is the end of a revisit, not a place to start another.
-        base.revisit = holdReason === 'REVISIT_ARRIVAL' ? no('Already at a viewpoint.') : YES;
+        // The backend accepts revisits from any HOLDING state, including arrival.
+        base.revisit = YES;
         break;
       case 'PREPARING_REJOIN':
-        // The table allows a takeover here only if the backend says so, so this is
-        // the one row where manualControlReady decides.
-        base.takeControls = mission?.manualControlReady
-          ? YES
-          : no('The aircraft is not ready to hand over control.');
+        // The backend does not accept takeover during rejoin preparation.
+        base.takeControls = no('Wait for the aircraft to finish preparing to rejoin.');
         base.resumeSearch = no('Already rejoining the search.');
+        base.revisit = no('Wait for the aircraft to rejoin the search route.');
         break;
       case 'REJOINING':
         base.takeControls = YES;
         base.resumeSearch = no('Already rejoining the search.');
+        base.revisit = no('Wait for the aircraft to rejoin the search route.');
         break;
       case 'REVISITING':
         base.takeControls = YES;
         base.cancelRevisit = YES;
         base.resumeSearch = no('Cancel the revisit or wait for it to arrive.');
+        base.revisit = no('Cancel the current revisit or wait for it to arrive.');
         break;
       default:
         break;
