@@ -15,6 +15,16 @@ export interface TelemetryData {
   /** Degrees 0-360. null when the vehicle reports heading as unknown. */
   headingDeg: number | null;
   groundSpeedMps: number;
+  /**
+   * PHASE 3. Estimated metres above the ground directly beneath the aircraft,
+   * computed by the backend from terrain and telemetry.
+   *
+   * Null when the backend cannot supply it, including on any backend without the
+   * coverage slice. The readout then shows unavailable rather than falling back to
+   * relativeAltitudeM, which measures from the takeoff point and is a different
+   * number wherever the ground is not flat.
+   */
+  altitudeAglM: number | null;
 }
 
 export interface TelemetryUpdateMessage {

@@ -3,7 +3,10 @@ import { Panel } from '../../components/Panel';
 import type { DetectionCandidate } from '../../types/detections';
 import type { Route } from '../../types/routes';
 import { editMode, localIssue, type PlanningAction, type PlanningState } from '../planning/planningState';
+import type { RevisitPolicy } from './detectionMarkerLayer';
 import type { DronePose } from './headingIndicator';
+import type { RouteProgress } from '../../types/coverage';
+import type { CoverageTile } from '../coverage/coverageState';
 import { MapView, type MapFocus } from './MapView';
 
 interface Props {
@@ -13,7 +16,16 @@ interface Props {
   drone: DronePose | null;
   detections: DetectionCandidate[];
   focus: MapFocus | null;
+  /** PHASE 3. Passed straight through to the map's coverage layers. */
+  coverageTiles?: ReadonlyMap<string, CoverageTile>;
+  routeProgress?: RouteProgress | null;
+  missionPlanId?: string | null;
+  displayedPlanId?: string | null;
   onSelectDetection: (candidateId: string) => void;
+  /** PHASE 2. Mission-side permission for the popup's Revisit action. */
+  revisitPolicy: RevisitPolicy;
+  /** PHASE 2. Receives a candidate id only; never a coordinate. */
+  onRevisitDetection: (candidateId: string) => void;
 }
 
 function hint(planning: PlanningState): string | null {
@@ -33,6 +45,8 @@ function hint(planning: PlanningState): string | null {
 
 export function MapPanel({
   planning, dispatch, route, drone, detections, focus, onSelectDetection,
+  revisitPolicy, onRevisitDetection,
+  coverageTiles, routeProgress, missionPlanId, displayedPlanId,
 }: Props) {
   const [centerRequest, setCenterRequest] = useState(0);
   const mode = editMode(planning);
@@ -65,7 +79,13 @@ export function MapPanel({
           detections={detections}
           centerOnDroneRequest={centerRequest}
           focus={focus}
+          coverageTiles={coverageTiles}
+          routeProgress={routeProgress}
+          missionPlanId={missionPlanId}
+          displayedPlanId={displayedPlanId}
           onSelectDetection={onSelectDetection}
+          revisitPolicy={revisitPolicy}
+          onRevisitDetection={onRevisitDetection}
           onAddVertex={(point) => dispatch({ type: 'ADD_VERTEX', point })}
           onClose={() => dispatch({ type: 'CLOSE_POLYGON' })}
           onMoveVertex={(index, point) => dispatch({ type: 'MOVE_VERTEX', index, point })}

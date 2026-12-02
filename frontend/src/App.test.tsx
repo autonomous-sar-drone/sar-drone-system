@@ -24,6 +24,11 @@ function missionUpdate(missionState: MissionState, extra: Partial<MissionUpdateD
     activeTarget: null,
     runtimeError: null,
     interruptionReason: null,
+    flightActivity: null,
+    holdReason: null,
+    activeRevisitCandidateId: null,
+    manualControlReady: false,
+    routeProgress: null,
     timestamp: '2026-10-26T16:00:00Z',
     ...extra,
   };
@@ -32,7 +37,12 @@ function missionUpdate(missionState: MissionState, extra: Partial<MissionUpdateD
 beforeEach(() => {
   events = {
     reading: null, status: 'connecting', nowMs: 0, mission: null, vision: null,
-    detection: null, reconnectGeneration: 0, socketOpen: true,
+    detection: null,
+    coverage: null,
+    // A healthy system is the default for these tests. Terrain readiness gates the
+    // actions that authorize flight, and it has its own tests below.
+    terrain: { state: 'READY', message: null },
+    reconnectGeneration: 0, socketOpen: true,
   };
 });
 
@@ -146,11 +156,46 @@ describe('search area and route preview flow', () => {
     expect(map()).toHaveAttribute('data-mode', 'locked');
     expect(controls().getByRole('button', { name: 'Commence mission' })).toBeEnabled();
     expect(screen.getByText('2 waypoints, 616 m')).toBeInTheDocument();
+    expect(screen.getByText('25 m above ground')).toBeInTheDocument();
 
     click('Edit search area');
     expect(map()).toHaveAttribute('data-route-waypoints', '0');
     expect(map()).toHaveAttribute('data-mode', 'editing');
     expect(controls().queryByRole('button', { name: 'Commence mission' })).toBeNull();
+  });
+
+  it('allows planning but gates Commence until terrain is ready', async () => {
+    const fetchMock = mockFetch(200, plan);
+    events = { ...events, terrain: null };
+    const view = render(<App />);
+    await drawClosedSquare();
+    await act(async () => fireEvent.click(controls().getByRole('button', { name: 'Generate mission plan' })));
+    const commence = () => controls().getByRole('button', { name: 'Commence mission' });
+    expect(commence()).toBeDisabled();
+    expect(commence()).toHaveAttribute('title', 'Waiting for terrain data.');
+    fireEvent.click(commence());
+    expect(fetchMock.mock.calls.some(([url]) => url === '/api/missions/commence')).toBe(false);
+    events = { ...events, terrain: { state: 'PREPARING', message: null } };
+    view.rerender(<App />);
+    expect(commence()).toBeDisabled();
+    events = { ...events, terrain: { state: 'READY', message: null } };
+    view.rerender(<App />);
+    expect(commence()).toBeEnabled();
+  });
+
+  it('gates Continue search until terrain is ready', () => {
+    events = { ...events, mission: missionUpdate('INTERRUPTED'), terrain: null };
+    const view = render(<App />);
+    const resume = () => controls().getByRole('button', { name: 'Continue search' });
+    expect(resume()).toBeDisabled();
+    expect(resume()).toHaveAttribute('title', 'Waiting for terrain data.');
+    events = { ...events, terrain: { state: 'UNAVAILABLE', message: 'No terrain here.' } };
+    view.rerender(<App />);
+    expect(resume()).toBeDisabled();
+    expect(resume()).toHaveAttribute('title', 'No terrain here.');
+    events = { ...events, terrain: { state: 'READY', message: null } };
+    view.rerender(<App />);
+    expect(resume()).toBeEnabled();
   });
 
   it('blocks generation when a drag makes edges cross', async () => {
@@ -243,6 +288,29 @@ describe('live mission controls', () => {
     expect(within(screen.getByRole('alert')).queryByRole('button', { name: 'Dismiss' })).toBeNull();
   });
 
+  it('shows the historical viewpoint rather than the search target during revisit', () => {
+    events = { ...events, mission: missionUpdate('PAUSED', {
+      flightActivity: 'REVISITING',
+      activeTarget: { latitudeDeg: 30.2291, longitudeDeg: -97.7555,
+        altitudeM: 25, altitudeReference: 'HOME_RELATIVE' },
+    }) };
+    render(<App />);
+    expect(screen.getByText('Historical camera viewpoint')).toBeInTheDocument();
+    expect(screen.queryByText('Flying to')).toBeNull();
+  });
+
+  it('shows the original search route during rejoining', () => {
+    events = { ...events, mission: missionUpdate('RUNNING', {
+      flightActivity: 'REJOINING',
+      activeTarget: { latitudeDeg: 30.2291, longitudeDeg: -97.7555,
+        altitudeM: 25, altitudeReference: 'HOME_RELATIVE' },
+    }) };
+    render(<App />);
+    expect(screen.getByText('Rejoining search route')).toBeInTheDocument();
+    expect(screen.getByText('Original search route')).toBeInTheDocument();
+    expect(screen.queryByText('Flying to')).toBeNull();
+  });
+
   it('names the waypoint the drone is flying to', () => {
     events = {
       ...events,
@@ -297,7 +365,9 @@ describe('new search after completed execution', () => {
 
     await act(async () => fireEvent.click(controls().getByRole('button', { name: 'Commence mission' })));
     const calls = fetchMock.mock.calls as unknown as [string, RequestInit][];
-    const missionCalls = calls.map(([url]) => url).filter((url) => url !== '/api/detections');
+    // Collections the console loads on mount, which are not part of this sequence.
+    const onMount = ['/api/detections', '/api/coverage'];
+    const missionCalls = calls.map(([url]) => url).filter((url) => !onMount.includes(url));
     expect(missionCalls).toEqual(['/api/routes/preview', '/api/missions/commence']);
     expect(JSON.parse(callTo(fetchMock, '/api/missions/commence')[1].body as string)).toEqual({ planId: 'plan-2' });
     // The HTTP response isn't authoritative for UI mission state; only WS updates are.
@@ -424,5 +494,164 @@ describe('detections on the map', () => {
     const button = await screen.findByRole('button', { name: 'Show on map' });
     await act(async () => fireEvent.click(button));
     expect(map()).toHaveAttribute('data-focus', '30.2291,-97.7555');
+  });
+});
+
+/* ------------------------------------------------------------------ PHASE 2 */
+
+describe('manual control and revisit in the action row', () => {
+  const PHASE_2 = { flightActivity: 'SEARCHING', manualControlReady: true } as const;
+
+  it('offers Take controls while searching, and keeps it in the same slot', () => {
+    events = { ...events, mission: missionUpdate('RUNNING', PHASE_2) };
+    render(<App />);
+
+    const buttons = controls().getAllByRole('button');
+    expect(buttons[0]).toHaveTextContent('Take controls');
+    expect(buttons[0]).toBeEnabled();
+    expect(controls().queryByRole('button', { name: 'Give controls' })).toBeNull();
+  });
+
+  it('swaps Take for Give in that same slot once manual control is active', () => {
+    events = {
+      ...events,
+      mission: missionUpdate('PAUSED', { flightActivity: 'MANUAL_CONTROL', manualControlReady: true }),
+    };
+    render(<App />);
+
+    const buttons = controls().getAllByRole('button');
+    expect(buttons[0]).toHaveTextContent('Give controls');
+    expect(controls().queryByRole('button', { name: 'Take controls' })).toBeNull();
+    // Resuming the search straight out of manual flight is not offered.
+    expect(controls().getByRole('button', { name: 'Resume search' })).toBeDisabled();
+  });
+
+  it('disables the Phase 2 actions, with a reason, against a backend that lacks them', () => {
+    events = { ...events, mission: missionUpdate('RUNNING') };
+    render(<App />);
+
+    const take = controls().getByRole('button', { name: 'Take controls' });
+    expect(take).toBeDisabled();
+    expect(take).toHaveAttribute('title', 'Waiting for aircraft flight status.');
+    // The existing controls are untouched.
+    expect(controls().getByRole('button', { name: 'Pause' })).toBeEnabled();
+    expect(controls().getByRole('button', { name: 'Stop and return home' })).toBeEnabled();
+  });
+
+  it('posts take-controls to the execution', async () => {
+    const fetchMock = mockFetch(200, {
+      executionId: 'exec-1',
+      planId: 'plan-1',
+      missionState: 'PAUSED',
+      flightActivity: 'MANUAL_CONTROL',
+    });
+    events = { ...events, mission: missionUpdate('RUNNING', PHASE_2) };
+    render(<App />);
+
+    await act(async () => fireEvent.click(controls().getByRole('button', { name: 'Take controls' })));
+    expect(callTo(fetchMock, '/api/missions/exec-1/take-controls')).toBeTruthy();
+  });
+
+  it('holds every other action while a command is in flight', async () => {
+    let release: (value: Response) => void = () => {};
+    const pending = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const fn = vi.fn(async (url: string) => {
+      if (url === '/api/detections') {
+        return new Response(JSON.stringify(EMPTY_DETECTIONS), { status: 200 });
+      }
+      return pending;
+    });
+    vi.stubGlobal('fetch', fn);
+    events = { ...events, mission: missionUpdate('RUNNING', PHASE_2) };
+    render(<App />);
+
+    await act(async () => fireEvent.click(controls().getByRole('button', { name: 'Take controls' })));
+
+    // Two requests racing for ownership of one aircraft is the case where the
+    // loser's response leaves the console showing the wrong side of a handover.
+    expect(controls().getByRole('button', { name: 'Taking controls…' })).toBeDisabled();
+    expect(controls().getByRole('button', { name: 'Pause' })).toBeDisabled();
+    expect(controls().getByRole('button', { name: 'Stop and return home' })).toBeDisabled();
+
+    await act(async () => {
+      release(new Response(JSON.stringify({ executionId: 'exec-1', planId: 'plan-1', missionState: 'PAUSED' }), { status: 200 }));
+      await pending;
+    });
+  });
+
+  it('explains a rejected takeover using the shared 409 envelope', async () => {
+    mockFetch(409, {
+      detail: { code: 'MISSION_ACTION_NOT_ALLOWED', message: 'not allowed', details: {} },
+    });
+    events = { ...events, mission: missionUpdate('RUNNING', PHASE_2) };
+    render(<App />);
+
+    await act(async () => fireEvent.click(controls().getByRole('button', { name: 'Take controls' })));
+
+    expect(screen.getByRole('alert')).toHaveTextContent("That isn't allowed right now");
+    // The backend still owns the state, so the row does not move itself.
+    expect(controls().getByRole('button', { name: 'Take controls' })).toBeEnabled();
+  });
+
+  it('offers Cancel revisit only while a revisit is running', () => {
+    events = { ...events, mission: missionUpdate('PAUSED', { flightActivity: 'HOLDING', holdReason: 'OPERATOR_PAUSE' }) };
+    const first = render(<App />);
+    expect(controls().queryByRole('button', { name: 'Cancel revisit' })).toBeNull();
+    first.unmount();
+
+    events = {
+      ...events,
+      mission: missionUpdate('PAUSED', {
+        flightActivity: 'REVISITING',
+        activeRevisitCandidateId: 'cand-1',
+      }),
+    };
+    render(<App />);
+    expect(controls().getByRole('button', { name: 'Cancel revisit' })).toBeEnabled();
+  });
+
+  it('posts cancel-revisit to the execution', async () => {
+    const fetchMock = mockFetch(200, { executionId: 'exec-1', planId: 'plan-1', missionState: 'PAUSED' });
+    events = {
+      ...events,
+      mission: missionUpdate('PAUSED', {
+        flightActivity: 'REVISITING',
+        activeRevisitCandidateId: 'cand-1',
+      }),
+    };
+    render(<App />);
+
+    await act(async () => fireEvent.click(controls().getByRole('button', { name: 'Cancel revisit' })));
+    expect(callTo(fetchMock, '/api/missions/exec-1/cancel-revisit')).toBeTruthy();
+  });
+
+  it('shows what the aircraft is doing, not just the lifecycle state', () => {
+    events = {
+      ...events,
+      mission: missionUpdate('PAUSED', { flightActivity: 'HOLDING', holdReason: 'REVISIT_ARRIVAL' }),
+    };
+    render(<App />);
+
+    expect(screen.getByText('Holding at viewpoint')).toBeInTheDocument();
+    expect(screen.getByText('Arrived at the stored viewpoint')).toBeInTheDocument();
+  });
+
+  it('shows the key legend only while manual control is active', () => {
+    events = { ...events, mission: missionUpdate('RUNNING', PHASE_2) };
+    const first = render(<App />);
+    expect(screen.queryByLabelText('Manual flight keys')).toBeNull();
+    first.unmount();
+
+    events = {
+      ...events,
+      mission: missionUpdate('PAUSED', { flightActivity: 'MANUAL_CONTROL', manualControlReady: true }),
+    };
+    render(<App />);
+    const legend = screen.getByLabelText('Manual flight keys');
+    expect(within(legend).getByText('Forward / back')).toBeInTheDocument();
+    expect(within(legend).getByText('Yaw left / right')).toBeInTheDocument();
+    expect(within(legend).getByText('Climb / descend')).toBeInTheDocument();
   });
 });

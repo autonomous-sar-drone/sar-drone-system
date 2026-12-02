@@ -27,6 +27,7 @@ const telemetry = {
   data: {
     timestamp: '2026-09-30T18:00:00Z',
     latitudeDeg: 1, longitudeDeg: 2, relativeAltitudeM: 3, headingDeg: null, groundSpeedMps: 4,
+    altitudeAglM: 18,
   },
 };
 
@@ -68,7 +69,7 @@ describe('EventsClient', () => {
     const s = FakeSocket.instances[0];
     s.open();
     s.receive('garbage');
-    s.receive({ type: 'coverage_update', data: {} });
+    s.receive({ type: 'weather_update', data: {} });
     s.receive(telemetry);
     expect(messages).toEqual([telemetry]);
   });

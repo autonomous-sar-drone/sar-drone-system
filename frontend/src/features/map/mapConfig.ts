@@ -51,6 +51,8 @@ export const MAP_COLORS = {
   areaError: '#c62828',
   blocked: '#b0002a',
   route: '#315e90',
+  /** PHASE 3. Legs the backend has reported as actually flown. */
+  routeFlown: '#2f7d4f',
   casing: '#ffffff',
   drone: '#283229',
   droneHeading: '#283229',

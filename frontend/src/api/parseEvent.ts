@@ -1,4 +1,14 @@
+import { parseCorners, parseCoverageStatus } from './coverageClient';
 import { parseCandidate } from './detectionsClient';
+import { parseFlightActivity, parseHoldReason, parseRouteProgress } from './missionsClient';
+import { isValidCellIndex } from '../features/coverage/coverageTiles';
+import {
+  TERRAIN_STATES,
+  type CoverageTileUpdate,
+  type CoverageUpdateData,
+  type TerrainState,
+  type TerrainStatus,
+} from '../types/coverage';
 import type { DetectionUpdateData } from '../types/detections';
 import type { EventMessage } from '../types/events';
 import {
@@ -56,6 +66,12 @@ function parseTelemetryData(raw: unknown): TelemetryData | string {
     relativeAltitudeM: d.relativeAltitudeM as number,
     headingDeg: d.headingDeg as number | null,
     groundSpeedMps: d.groundSpeedMps as number,
+    // PHASE 3. Optional, and deliberately NOT derived from relativeAltitudeM when
+    // absent: height above takeoff and height above ground differ by the terrain
+    // under the aircraft, so a fallback would be a fabricated altitude. A negative
+    // value is impossible above ground and is treated as unavailable.
+    altitudeAglM:
+      isFiniteNumber(d.altitudeAglM) && d.altitudeAglM >= 0 ? d.altitudeAglM : null,
   };
 }
 
@@ -138,6 +154,20 @@ function parseMissionData(raw: unknown): MissionUpdateData | string {
     runtimeError,
     interruptionReason,
     timestamp: d.timestamp,
+    // PHASE 2. Unlike the fields above, an unrecognized value here is NOT a parse
+    // failure. These arrive on the same socket the whole console depends on, and a
+    // backend that adds an activity this build has not seen must not be able to stop
+    // telemetry, state and errors from reaching the operator.
+    flightActivity: parseFlightActivity(d.flightActivity),
+    holdReason: parseHoldReason(d.holdReason),
+    activeRevisitCandidateId:
+      typeof d.activeRevisitCandidateId === 'string' && d.activeRevisitCandidateId !== ''
+        ? d.activeRevisitCandidateId
+        : null,
+    manualControlReady: d.manualControlReady === true,
+    // PHASE 3. Absent on any backend without the coverage slice, in which case the
+    // route is drawn exactly as it always was.
+    routeProgress: parseRouteProgress(d.routeProgress),
   };
 }
 
@@ -208,6 +238,71 @@ function parseDetectionData(raw: unknown): DetectionUpdateData | string {
   return { sessionId: raw.sessionId, revision: raw.revision, candidate };
 }
 
+function parseTileUpdate(raw: unknown): CoverageTileUpdate | string {
+  if (!isObj(raw)) return 'tileUpdates entry is not an object';
+  if (!Number.isInteger(raw.tileRow) || !Number.isInteger(raw.tileCol)) {
+    return 'tileRow and tileCol must be integers';
+  }
+  const cornersLonLat = parseCorners(raw.cornersLonLat);
+  if (cornersLonLat === null) {
+    return 'cornersLonLat must be four [longitude, latitude] pairs';
+  }
+  if (!Array.isArray(raw.addedCells)) return 'addedCells is missing or not an array';
+  // An index outside the tile cannot be drawn, and silently keeping it would leave
+  // the observed set disagreeing with what is on screen.
+  if (!raw.addedCells.every(isValidCellIndex)) {
+    return 'addedCells contains an index outside the tile';
+  }
+  return {
+    tileRow: raw.tileRow as number,
+    tileCol: raw.tileCol as number,
+    cornersLonLat,
+    addedCells: raw.addedCells as number[],
+  };
+}
+
+function parseCoverageData(raw: unknown): CoverageUpdateData | string {
+  if (!isObj(raw)) return 'data is not an object';
+  if (typeof raw.sessionId !== 'string' || raw.sessionId === '') {
+    return 'sessionId is missing or not a string';
+  }
+  if (!isFiniteNumber(raw.revision) || raw.revision < 0) return 'revision is missing or negative';
+
+  // Absent means no tiles changed, which is a valid status-only update and is
+  // explicitly NOT a clear.
+  const rawTiles = raw.tileUpdates === undefined ? [] : raw.tileUpdates;
+  if (!Array.isArray(rawTiles)) return 'tileUpdates is not an array';
+  const tileUpdates: CoverageTileUpdate[] = [];
+  for (const entry of rawTiles) {
+    const tile = parseTileUpdate(entry);
+    if (typeof tile === 'string') return tile;
+    tileUpdates.push(tile);
+  }
+
+  return {
+    sessionId: raw.sessionId,
+    revision: raw.revision,
+    reset: raw.reset === true,
+    tileUpdates,
+    ...parseCoverageStatus(raw),
+  };
+}
+
+function parseTerrainStatus(raw: unknown): TerrainStatus | string {
+  if (!isObj(raw)) return 'data is not an object';
+  // An unrecognized state resolves to null rather than failing, and null is treated
+  // as not ready everywhere it is used. A newer backend must be able to add a state
+  // without this build granting flight authority on a word it does not know.
+  const state =
+    typeof raw.state === 'string' && TERRAIN_STATES.includes(raw.state as TerrainState)
+      ? (raw.state as TerrainState)
+      : null;
+  return {
+    state,
+    message: typeof raw.message === 'string' && raw.message !== '' ? raw.message : null,
+  };
+}
+
 /** Parse one raw WebSocket frame. Never throws. */
 export function parseEvent(raw: string): ParseResult {
   let json: unknown;
@@ -244,6 +339,16 @@ export function parseEvent(raw: string): ParseResult {
       const data = parseDetectionData(msg.data);
       if (typeof data === 'string') return { kind: 'invalid', reason: `detection_update: ${data}` };
       return { kind: 'ok', message: { type: 'detection_update', data } };
+    }
+    case 'coverage_update': {
+      const data = parseCoverageData(msg.data);
+      if (typeof data === 'string') return { kind: 'invalid', reason: `coverage_update: ${data}` };
+      return { kind: 'ok', message: { type: 'coverage_update', data } };
+    }
+    case 'terrain_status': {
+      const data = parseTerrainStatus(msg.data);
+      if (typeof data === 'string') return { kind: 'invalid', reason: `terrain_status: ${data}` };
+      return { kind: 'ok', message: { type: 'terrain_status', data } };
     }
     default:
       return { kind: 'unknown_type', type: msg.type };
