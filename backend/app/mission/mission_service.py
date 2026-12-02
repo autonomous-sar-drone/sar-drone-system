@@ -26,6 +26,7 @@ from app.geospatial.terrain_navigation import (
 )
 from app.geospatial.route_planning import generate_route
 from app.geospatial.search_area_validation import validate_search_area
+from app.mission.route_progress import RouteProgressTracker
 from app.mission.manual_input_safety import (
     ManualInputFrame, ManualInputSafety, ManualSafetyLimits,
     ManualSafetyDecision, NEUTRAL_VELOCITY,
@@ -38,6 +39,7 @@ from app.mission.errors import (
 )
 from app.runtime.mission_hub import MissionHub
 from app.runtime.telemetry_hub import TelemetryHub
+from app.runtime.terrain_readiness import PLAN_MARGIN_M, TerrainReadiness, validate_envelope
 from app.vehicle.errors import VehicleCommandError
 
 
@@ -93,6 +95,7 @@ class MissionService:
         terrain_lookahead_m: float = 8.0,
         rtl_home_altitude_m: float | None = None,
         candidate_store: CandidateStore | None = None,
+        terrain_readiness: TerrainReadiness | None = None,
     ) -> None:
         self._telemetry_hub = telemetry_hub
         self._mission_hub = mission_hub
@@ -108,6 +111,7 @@ class MissionService:
         self._max_route_distance_m = max_route_distance_m
         self._vehicle = vehicle
         self._terrain_grid = terrain_grid
+        self._terrain_readiness = terrain_readiness
         self._terrain_step_m = terrain_step_m
         self._rtl_home_altitude_m = rtl_home_altitude_m
         if not 3 <= terrain_lookahead_m <= 30:
@@ -144,6 +148,9 @@ class MissionService:
         self._state = MissionState.IDLE
         self._proposed_plan: MissionPlan | None = None
         self._current_execution: MissionExecution | None = None
+        self._route_progress: RouteProgressTracker | None = None
+        self._coverage_window: tuple[str, str, int, int] | None = None
+        self._coverage_interval_id = 0
 
         # route previews have their own lock, mission actions share one lock
         # so pause, stop, and resume cannot overlap
@@ -174,6 +181,19 @@ class MissionService:
                 capture_unix_ms > int(datetime.now(timezone.utc).timestamp() * 1000) + 250):
             return None
         return execution.execution_id
+
+    def coverage_window(self) -> tuple[str, str, int, int] | None:
+        """Current continuous autonomous search interval (execution, plan, UTC start ms, interval ID)."""
+        execution, plan = self._current_execution, self._proposed_plan
+        if (self._action_lock.locked() or execution is None or plan is None or
+                execution.plan_id != plan.plan_id or self._coverage_window is None or
+                execution.state != MissionState.RUNNING or execution.flight_activity != FlightActivity.SEARCHING or
+                not 0 < len(execution.completed_targets) < len(plan.route.waypoints) or
+                self._recovery_commands or self._resuming_to_checkpoint or
+                self._background_execution_error is not None or self._vehicle is None):
+            return None
+        status = self._vehicle.get_status()
+        return self._coverage_window if status.connected and status.armed and status.flight_mode == "GUIDED" else None
 
     @property
     def state(self) -> MissionState:
@@ -283,6 +303,22 @@ class MissionService:
                 route_metrics=metrics,
             )
 
+            if self._terrain_readiness is not None:
+                grid = self._terrain_readiness.ready_grid()
+                if grid is None:
+                    raise MissionPlanningError(
+                        MissionPlanningErrorCode.VEHICLE_POSITION_UNAVAILABLE,
+                        self._terrain_readiness.status.message or "Terrain is still being prepared.",
+                        {"reason": "TERRAIN_UNAVAILABLE"},
+                    )
+                try:
+                    validate_envelope(grid, (*search_area.vertices, *route.waypoints, telemetry))
+                except ValueError as exc:
+                    raise MissionPlanningError(
+                        MissionPlanningErrorCode.SEARCH_AREA_OUT_OF_RANGE,
+                        str(exc), {"reason": "TERRAIN_PATH_INVALID"},
+                    ) from exc
+
             self._proposed_plan = plan
 
             return plan
@@ -297,6 +333,7 @@ class MissionService:
 
             plan = self._require_current_plan(plan_id)
             vehicle = self._require_ready_vehicle()
+            self._require_terrain_ready(select=True)
 
             # subscribe before reading the latest position, so no samples are
             # missed between the starting snapshot and ongoing history
@@ -304,6 +341,13 @@ class MissionService:
 
             try:
                 telemetry = self._validate_execution_telemetry(latest)
+                if self._terrain_readiness is not None:
+                    self._require_launch_origin(telemetry)
+                    try:
+                        validate_envelope(self._terrain_grid, (*plan.search_area.vertices,
+                                                             *plan.route.waypoints, telemetry))
+                    except ValueError as exc:
+                        raise self._terrain_error(exc) from exc
                 terrain_commands = self._build_internal_commands(plan, telemetry)
             except MissionExecutionError:
                 await self._telemetry_hub.unsubscribe(telemetry_queue)
@@ -335,6 +379,10 @@ class MissionService:
             )
 
             self._current_execution = execution
+            self._route_progress = RouteProgressTracker(
+                plan.route.waypoints,
+                3.0 if self._terrain_grid is not None else 2 * self._target_reached_tolerance_m,
+            )
             self._set_state(MissionState.PREFLIGHT_CHECK)
             self._return_terminal_state = None
             self._resuming_to_checkpoint = False
@@ -496,6 +544,7 @@ class MissionService:
                     {"reason": "REVISIT_UNAVAILABLE"},
                 )
             self._require_camera_ready()
+            self._require_terrain_ready()
             vehicle = self._require_ready_vehicle()
             status = vehicle.get_status()
             if not status.armed or status.flight_mode not in ("GUIDED", "BRAKE"):
@@ -521,6 +570,8 @@ class MissionService:
                     sample.latitude_deg, sample.longitude_deg, sample.relative_altitude_m,
                     AltitudeReference.HOME_RELATIVE,
                 )
+                if self._terrain_readiness is not None:
+                    validate_envelope(grid, (departure, arrival))
                 relocation = plan_terrain_relocation_chain(
                     grid, departure, (arrival,), desired_agl,
                     spacing_m=self._terrain_step_m,
@@ -549,6 +600,7 @@ class MissionService:
             self._revisit_yaw_rad = viewpoint.yaw_rad
             self._revisit_yaw_requested_at_s = None
             try:
+                self._require_terrain_ready()
                 await self._call_vehicle(vehicle.set_guided())
                 await self._guide_revisit(vehicle, sample, force=True)
             except (MissionExecutionError, ValueError) as exc:
@@ -564,6 +616,7 @@ class MissionService:
                     raise self._terrain_error(exc) from exc
                 raise
             if anchor is not None:
+                self._record_search_departure(execution, sample)
                 self._route_departure_anchor = anchor
             execution.flight_activity = FlightActivity.REVISITING
             execution.hold_reason = None
@@ -614,6 +667,7 @@ class MissionService:
                     FlightActivity.REJOINING, FlightActivity.REVISITING):
                 self._raise_action_not_allowed("take_controls")
             self._require_camera_ready()
+            self._require_terrain_ready()
             vehicle = self._require_ready_vehicle()
             status = vehicle.get_status()
             if not status.armed or status.flight_mode not in ("GUIDED", "BRAKE"):
@@ -649,6 +703,7 @@ class MissionService:
             await self._call_vehicle(vehicle.hold())
             self._clear_revisit_locked()
             if departure is not None:
+                self._record_search_departure(execution, sample)
                 self._route_departure_anchor = departure
             self._last_guidance_target = None
             self._last_guidance_sent_at = None
@@ -715,6 +770,7 @@ class MissionService:
                 self._raise_action_not_allowed("open_manual_channel")
             if self._terrain_grid is None:
                 self._raise_action_not_allowed("open_manual_channel")
+            self._require_terrain_ready()
             vehicle = self._require_ready_vehicle()
             status = vehicle.get_status()
             if not status.armed or status.flight_mode not in ("BRAKE", "GUIDED"):
@@ -727,11 +783,14 @@ class MissionService:
             except ValueError as exc:
                 raise self._terrain_error(exc) from exc
             gate = ManualInputSafety(self._terrain_grid, execution.execution_id,
-                                     str(uuid4()), self._manual_limits)
+                                     str(uuid4()), self._manual_limits,
+                                     boundary_margin_m=PLAN_MARGIN_M if self._terrain_readiness is not None else 0)
             # GUIDED is only enabled with a real socket requesting a new epoch.
             # A failure leaves BRAKE/PAUSED with no accepted movement authority.
             try:
+                self._require_terrain_ready()
                 await self._call_vehicle(vehicle.set_guided())
+                self._require_terrain_ready()
                 await self._neutral_if_guided_locked(vehicle)
             except MissionExecutionError:
                 try:
@@ -780,7 +839,8 @@ class MissionService:
             if self._manual_safety.timed_out(now_s):
                 self._manual_safety.invalidate_input()
             decision = self._manual_safety.evaluate(
-                frame, latest, vehicle.get_status(), now_monotonic_s=now_s)
+                frame, latest if self._terrain_is_ready() else None,
+                vehicle.get_status(), now_monotonic_s=now_s)
             velocity = decision.velocity if decision.accepted else NEUTRAL_VELOCITY
             # Errors from MAVLink invalidate the stream, not just this individual
             # packet: the controller must never keep accepting more key presses.
@@ -844,7 +904,7 @@ class MissionService:
             now_s = time.monotonic()
             neutral_needed = self._manual_safety.neutral_required(
                 now_monotonic_s=now_s, now_utc=datetime.now(timezone.utc),
-                telemetry=telemetry, status=status,
+                telemetry=telemetry if self._terrain_is_ready() else None, status=status,
             )
             if not neutral_needed:
                 return True
@@ -893,6 +953,15 @@ class MissionService:
             except MissionExecutionError:
                 logger.exception("Manual socket closed but BRAKE could not be confirmed")
 
+    def _record_search_departure(self, execution: MissionExecution, sample: TelemetrySample) -> None:
+        # The command handler can have a newer search sample than the monitor.
+        # Never move this accounting position while holding or relocating.
+        if (self._route_progress is not None and execution.state == MissionState.RUNNING
+                and execution.flight_activity == FlightActivity.SEARCHING
+                and not self._recovery_commands and not self._resuming_to_checkpoint
+                and self._background_execution_error is None):
+            self._route_progress.observe(sample, len(execution.completed_targets))
+
     async def pause(self, execution_id: str) -> MissionExecution:
         async with self._action_lock:
             execution = self._require_current_execution(execution_id)
@@ -902,8 +971,35 @@ class MissionService:
 
             vehicle = self._require_ready_vehicle()
 
+            # Preserve the departure before braking on a real search leg.
+            # Later manual/revisit commands must not replace it with a drifted
+            # hold position, and plain Resume must not bypass part of the leg.
+            departure = None
+            sample = None
+            if (self._terrain_grid is not None and self._route_departure_anchor is None
+                    and execution.flight_activity == FlightActivity.SEARCHING
+                    and execution.completed_targets and execution.active_target is not None
+                    and not self._recovery_commands and not self._resuming_to_checkpoint
+                    and self._background_execution_error is None):
+                sample = await self._latest_navigation_sample()
+                if sample is not None:
+                    try:
+                        self._terrain_grid.height_geo(sample.latitude_deg, sample.longitude_deg)
+                        departure = RouteDepartureAnchor(
+                            position=Waypoint(sample.latitude_deg, sample.longitude_deg,
+                                              sample.relative_altitude_m, AltitudeReference.HOME_RELATIVE),
+                            unfinished_target=execution.active_target,
+                            completed_count=len(execution.completed_targets),
+                        )
+                    except ValueError:
+                        # Pause remains available even if position cannot be used.
+                        pass
+
             # BRAKE has to be confirmed before the mission becomes PAUSED
             await self._call_vehicle(vehicle.hold())
+            if departure is not None and sample is not None:
+                self._record_search_departure(execution, sample)
+                self._route_departure_anchor = departure
             self._last_guidance_target = None
             self._last_guidance_sent_at = None
             execution.flight_activity = FlightActivity.HOLDING
@@ -927,6 +1023,7 @@ class MissionService:
                     details={"current_state": execution.state.value},
                 )
 
+            self._require_terrain_ready()
             vehicle = self._require_ready_vehicle()
 
             if self._terrain_grid is not None:
@@ -950,6 +1047,8 @@ class MissionService:
                 try:
                     origin = Waypoint(sample.latitude_deg, sample.longitude_deg,
                                       sample.relative_altitude_m, AltitudeReference.HOME_RELATIVE)
+                    if self._terrain_readiness is not None:
+                        validate_envelope(self._terrain_grid, (origin, *destinations))
                     relocation = plan_terrain_relocation_chain(
                         self._terrain_grid, origin, destinations,
                         self._require_current_plan(execution.plan_id).planning_settings.search_altitude_m,
@@ -966,11 +1065,17 @@ class MissionService:
                 self._last_guidance_target = None
                 self._last_guidance_sent_at = None
 
+            self._require_terrain_ready()
             await self._call_vehicle(vehicle.set_guided())
-            if self._terrain_grid is not None:
-                await self._guide_recovery(vehicle, sample, force=True)
-            else:
-                await self._send_navigation_target(vehicle, execution.active_target)
+            try:
+                if self._terrain_grid is not None:
+                    await self._guide_recovery(vehicle, sample, force=True)
+                else:
+                    await self._send_navigation_target(vehicle, execution.active_target)
+            except MissionExecutionError:
+                if self._terrain_readiness is not None:
+                    await self._brake_if_manual_mode_locked(vehicle)
+                raise
 
             # Resume remains in REJOINING until the captured route position is reached.
             self._active_target_sent_at_utc = datetime.now(timezone.utc)
@@ -1029,16 +1134,11 @@ class MissionService:
             except MissionExecutionError:
                 logger.warning("Could not send neutral before RTL; requesting RTL anyway")
         _, latest = await self._telemetry_hub.get_latest()
-        if manual_active:
-            try:
-                telemetry = self._validate_execution_telemetry(latest)
-            except MissionExecutionError:
-                # The aircraft's own RTL controller can still be commanded even
-                # when position telemetry to the dashboard is stale. A checkpoint
-                # cannot truthfully be recorded without fresh coordinates.
-                telemetry = None
-        else:
+        try:
             telemetry = self._validate_execution_telemetry(latest)
+        except MissionExecutionError:
+            # Native RTL remains available without a fresh dashboard position.
+            telemetry = None
 
         # save where the aircraft actually stopped and which search target
         # it was following, continue needs both pieces
@@ -1101,10 +1201,13 @@ class MissionService:
                 )
 
             plan = self._require_current_plan(execution.plan_id)
+            self._require_terrain_ready()
             vehicle = self._require_ready_vehicle()
 
             _, latest = await self._telemetry_hub.get_latest()
             telemetry = self._validate_execution_telemetry(latest)
+            if self._terrain_readiness is not None:
+                self._require_launch_origin(telemetry)
 
             # keep the monitor subscribed while interrupted to preserve history
             # continue reuses it rather than creating another telemetry reader
@@ -1144,6 +1247,8 @@ class MissionService:
                             AltitudeReference.HOME_RELATIVE,
                         )
                         destinations = (checkpoint_target, self._navigation_target)
+                    if self._terrain_readiness is not None:
+                        validate_envelope(self._terrain_grid, (departure, *destinations))
                     relocation = plan_terrain_relocation_chain(
                         self._terrain_grid, departure, destinations,
                         plan.planning_settings.search_altitude_m, self._terrain_step_m,
@@ -1327,15 +1432,25 @@ class MissionService:
         vehicle: VehicleControl,
         search_altitude_m: float,
     ) -> None:
+        self._require_terrain_ready()
         if self._rtl_home_altitude_m is not None:
             await self._call_vehicle(vehicle.configure_safe_rtl(self._rtl_home_altitude_m))
+        self._require_terrain_ready()
         await self._call_vehicle(vehicle.set_guided())
 
         # arming is only needed when the vehicle reports disarmed
         # the vehicle adapter confirms the change when it sends the command
         if not vehicle.get_status().armed:
+            self._require_terrain_ready()
+            if self._terrain_readiness is not None:
+                self._require_launch_origin(self._validate_execution_telemetry(self._telemetry_hub.latest))
             await self._call_vehicle(vehicle.arm())
 
+        if self._terrain_readiness is not None and not await self._terrain_readiness.confirm_after_arm():
+            raise self._terrain_unavailable()
+        self._require_terrain_ready()
+        if self._terrain_readiness is not None:
+            self._require_launch_origin(self._validate_execution_telemetry(self._telemetry_hub.latest))
         await self._call_vehicle(vehicle.takeoff(search_altitude_m))
         await self._wait_for_takeoff_altitude(search_altitude_m)
 
@@ -1455,6 +1570,13 @@ class MissionService:
                                             details={"reason": "UNEXPECTED_DISARM"},
                                         )
 
+                                if (execution.state == MissionState.RUNNING or
+                                        execution.flight_activity == FlightActivity.REVISITING):
+                                    if not self._terrain_is_ready():
+                                        if vehicle is not None:
+                                            await self._brake_if_manual_mode_locked(vehicle)
+                                        raise self._terrain_unavailable()
+
                                 # drift while paused should never complete a waypoint
                                 if execution.state == MissionState.RUNNING:
                                     await self._handle_running_sample(execution, latest)
@@ -1524,6 +1646,8 @@ class MissionService:
         if target is None:
             return
         if not self._target_reached(sample, target):
+            if self._route_progress is not None and not self._resuming_to_checkpoint:
+                self._route_progress.observe(sample, len(execution.completed_targets))
             self._log_long_target_wait(execution, sample, target)
             return
 
@@ -1542,10 +1666,14 @@ class MissionService:
             execution.active_target = checkpoint.active_target
             self._active_target_sent_at_utc = datetime.now(timezone.utc)
             self._resuming_to_checkpoint = False
+            if self._route_progress is not None:
+                self._route_progress.observe(sample, len(execution.completed_targets))
             self._publish_execution()
             return
 
         logger.info("Mission %s reached waypoint %s", execution.execution_id, len(execution.completed_targets) + 1)
+        if self._route_progress is not None:
+            self._route_progress.reached(len(execution.completed_targets), sample)
         execution.completed_targets.append(target)
         plan = self._require_current_plan(execution.plan_id)
 
@@ -1624,6 +1752,7 @@ class MissionService:
                    first_target.altitude_m if first_target is not None else 0.0)
 
     async def _send_navigation_target(self, vehicle: VehicleControl, target: Waypoint) -> None:
+        self._require_terrain_ready()
         await self._call_vehicle(vehicle.go_to(target))
         if self._terrain_grid is not None:
             terrain_height = self._terrain_grid.height_geo(target.latitude_deg, target.longitude_deg)
@@ -1883,6 +2012,7 @@ class MissionService:
                     self._active_target_sent_at_utc = datetime.now(timezone.utc)
                     await self._guide_recovery(vehicle, sample, force=True)
                 else:
+                    rejoin_target = self._recovery_commands[end]
                     self._recovery_commands = ()
                     self._recovery_index = 0
                     self._recovery_segment_ends = ()
@@ -1897,6 +2027,9 @@ class MissionService:
                     self._last_guidance_target = None
                     self._last_guidance_sent_at = None
                     await self._guide_search(execution, sample, vehicle, force=True)
+                    if self._route_progress is not None:
+                        self._route_progress.observe(sample, len(execution.completed_targets),
+                                                     rejoin_target=rejoin_target)
                     execution.flight_activity = FlightActivity.SEARCHING
                     execution.active_target = plan.route.waypoints[
                         self._navigation_commands[self._navigation_index].visible_index
@@ -1908,9 +2041,13 @@ class MissionService:
             end = next(i for i, command in enumerate(self._navigation_commands)
                        if command.visible_index == visible and command.completes_visible)
             if not self._terrain_target_reached(sample, self._navigation_commands[end].target):
+                if self._route_progress is not None:
+                    self._route_progress.observe(sample, visible)
                 await self._guide_search(execution, sample, vehicle)
                 self._log_long_target_wait(execution, sample, self._navigation_commands[end].target)
                 return
+            if self._route_progress is not None:
+                self._route_progress.reached(visible, sample)
             execution.completed_targets.append(plan.route.waypoints[visible])
             logger.info("Mission %s reached waypoint %s", execution.execution_id, visible + 1)
             self._navigation_index = end + 1
@@ -2121,6 +2258,41 @@ class MissionService:
 
         return execution
 
+    def _terrain_is_ready(self) -> bool:
+        runtime = self._terrain_readiness
+        return runtime is None or (self._terrain_grid is not None and
+                                   runtime.ready_grid() is self._terrain_grid)
+
+    def _terrain_unavailable(self) -> MissionExecutionError:
+        return MissionExecutionError(
+            MissionExecutionErrorCode.VEHICLE_NOT_READY,
+            self._terrain_readiness.status.message or "Terrain is not ready for this flight.",
+            {"reason": "TERRAIN_UNAVAILABLE"},
+        )
+
+    def _require_terrain_ready(self, *, select: bool = False) -> None:
+        runtime = self._terrain_readiness
+        if runtime is None:
+            return
+        grid = runtime.ready_grid()
+        if grid is None or (not select and grid is not self._terrain_grid):
+            raise self._terrain_unavailable()
+        if select:
+            self._terrain_grid = grid
+            self._rtl_home_altitude_m = runtime.rtl_altitude_m
+
+    def _require_launch_origin(self, sample: TelemetrySample) -> None:
+        # A different launch point or an elevated platform would change the
+        # meaning of home-relative commands; never assume it is mapped ground.
+        try:
+            north, west = self._terrain_grid.geo_to_local(sample.latitude_deg, sample.longitude_deg)
+            ground = self._terrain_grid.height_local(north, west)
+            if (not math.hypot(north, west) <= 3 or not abs(ground) <= 1 or
+                    not abs(sample.relative_altitude_m - ground) <= 1):
+                raise ValueError("Aircraft must be on mapped ground near the validated home position")
+        except ValueError as exc:
+            raise self._terrain_error(exc) from exc
+
     def _require_camera_ready(self) -> None:
         if self._camera_available is not None and not self._camera_available():
             raise MissionExecutionError(
@@ -2174,9 +2346,35 @@ class MissionService:
             self._publish_execution()
 
     def _publish_execution(self) -> None:
-        if self._mission_hub is not None and self._current_execution is not None:
+        execution = self._current_execution
+        if execution is None:
+            return
+        if self._route_progress is not None:
+            searching = (
+                execution.state == MissionState.RUNNING
+                and execution.flight_activity == FlightActivity.SEARCHING
+                and execution.active_target is not None
+                and not self._resuming_to_checkpoint
+                and not self._recovery_commands
+                and self._background_execution_error is None
+            )
+            if not searching:
+                self._route_progress.suspend()
+            execution.route_progress = self._route_progress.snapshot(
+                len(execution.completed_targets), searching,
+            )
+        progress = execution.route_progress
+        if progress is None or progress.active_segment_index is None:
+            self._coverage_window = None
+        elif (self._coverage_window is None or
+              self._coverage_window[:2] != (execution.execution_id, execution.plan_id)):
+            # Do not credit frames captured before the first eligible search leg or during a diversion.
+            self._coverage_interval_id += 1
+            self._coverage_window = (execution.execution_id, execution.plan_id,
+                                     time.time_ns() // 1_000_000 + 1, self._coverage_interval_id)
+        if self._mission_hub is not None:
             self._mission_hub.publish(
-                self._current_execution, runtime_error=self._background_execution_error
+                execution, runtime_error=self._background_execution_error
             )
 
     def _raise_action_not_allowed(self, action: str) -> None:

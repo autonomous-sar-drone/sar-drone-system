@@ -66,7 +66,10 @@ def test_localizer_refuses_mismatched_source_or_stale_pose():
     out=BytesIO()
     Image.new("RGB", (640,360)).save(out,format="JPEG")
     history=PoseHistory()
-    localizer=PersonLocalizer(history,G)
+    from dataclasses import replace
+    from test_camera_footprint import terrain
+    grid = replace(terrain(), origin_latitude_deg=30.2672, origin_longitude_deg=-97.7431)
+    localizer=PersonLocalizer(history,G,lambda: grid)
     frame=CapturedFrame("webots-iris",1,None,100000,640,360,1.10,out.getvalue())
     assert localizer.estimate(frame,box()) is None
     from types import SimpleNamespace
@@ -75,3 +78,85 @@ def test_localizer_refuses_mismatched_source_or_stale_pose():
     assert localizer.estimate(frame,box()) is not None
     frame2=CapturedFrame("different-source",1,None,100000,640,360,1.10,out.getvalue())
     assert localizer.estimate(frame2,box()) is None
+
+
+@pytest.mark.parametrize('slope', [.35, -.35, 0.])
+def test_terrain_ray_matches_analytic_sloped_ground(slope):
+    from app.vision.person_localization import project_terrain
+    from test_camera_footprint import terrain, pose as terrain_pose
+    grid = terrain(lambda n,w: slope*n)
+    aircraft = terrain_pose(grid, alt=25)
+    hit = project_terrain(aircraft, box(), G, grid)
+    assert hit is not None
+    n, w = grid.geo_to_local(hit.latitude_deg, hit.longitude_deg)
+    # Ground z = slope*n, center ray z = 25.05 - tan(60)*(n-.32).
+    expected = (25.05 + .32*math.tan(math.pi/3))/(slope+math.tan(math.pi/3))
+    assert n == pytest.approx(expected, abs=1e-5)
+    assert w == pytest.approx(0, abs=1e-5)
+    assert (hit.method, hit.quality) == ('TERRAIN_RAYCAST', 'TERRAIN_ADJUSTED')
+    flat = project_flat_ground(aircraft, box(), G)
+    flat_n, _ = grid.geo_to_local(flat.latitude_deg, flat.longitude_deg)
+    if slope != 0:
+        assert abs(flat_n-expected) > 1
+    else:
+        assert flat_n == pytest.approx(expected, abs=.1)
+
+
+def test_below_home_ray_and_east_rotation():
+    from app.vision.person_localization import project_terrain
+    from test_camera_footprint import terrain, pose as terrain_pose
+    grid = terrain(lambda n,w: -min(max(n,0),24))
+    aircraft = terrain_pose(grid, n=28, alt=-6, yaw=math.pi/2)
+    hit = project_terrain(aircraft, box(), G, grid)
+    assert hit is not None
+    assert grid.geo_to_local(hit.latitude_deg, hit.longitude_deg) == pytest.approx(
+        (28, -.32-18.05/math.tan(math.pi/3)), abs=1e-5)
+    assert project_flat_ground(aircraft, box(), G) is None
+
+
+def test_terrain_uses_first_ridge_hit():
+    from app.vision.person_localization import project_terrain
+    from test_camera_footprint import terrain, pose as terrain_pose
+    grid = terrain(lambda n,w: 14. if n == 8 else 0.)
+    hit = project_terrain(terrain_pose(grid, alt=18), box(), G, grid)
+    assert hit is not None
+    n, _ = grid.geo_to_local(hit.latitude_deg, hit.longitude_deg)
+    # On the uphill ridge face z=3.5*(n-4), before the flat-ground hit.
+    expected = (18.05 + .32*math.tan(math.pi/3) + 14)/(3.5+math.tan(math.pi/3))
+    assert n == pytest.approx(expected, abs=1e-5)
+    assert 4 < n < 8
+
+
+def test_terrain_ray_refuses_clipped_box_horizon_and_outside_grid():
+    from app.vision.person_localization import project_terrain
+    from test_camera_footprint import terrain, pose as terrain_pose
+    grid = terrain()
+    assert project_terrain(terrain_pose(grid), box(y=300,h=60), G, grid) is None
+    assert project_terrain(terrain_pose(grid,pitch=math.radians(80)), box(), G, grid) is None
+    assert project_terrain(terrain_pose(grid,n=58), box(), G, grid) is None
+    assert project_terrain(terrain_pose(grid,n=61), box(), G, grid) is None
+    assert project_terrain(terrain_pose(grid,alt=0), box(), G, grid) is None
+
+
+def test_single_person_ray_does_not_require_all_camera_corners_to_hit():
+    from app.vision.person_localization import project_terrain
+    from app.vision.camera_footprint import project_footprint
+    from test_camera_footprint import terrain, pose as terrain_pose
+    grid = terrain()
+    aircraft = terrain_pose(grid,n=45)
+    assert project_footprint(grid, aircraft, G) is None
+    assert project_terrain(aircraft, box(y=240,h=60), G, grid) is not None
+
+
+@pytest.mark.parametrize('yaw,pitch,roll', [(0,.1,.15),(1.2,-.1,-.12),(3.1,.15,0)])
+def test_flat_terrain_matches_legacy_ray_with_attitude_and_pixel_offset(yaw,pitch,roll):
+    from app.vision.person_localization import project_terrain
+    from test_camera_footprint import terrain, pose as terrain_pose
+    grid = terrain()
+    aircraft = terrain_pose(grid,alt=25,yaw=yaw,pitch=pitch,roll=roll)
+    bbox = box(x=400,y=150,w=20,h=80)
+    flat = project_flat_ground(aircraft,bbox,G)
+    hit = project_terrain(aircraft,bbox,G,grid)
+    assert flat and hit
+    assert grid.geo_to_local(hit.latitude_deg,hit.longitude_deg) == pytest.approx(
+        grid.geo_to_local(flat.latitude_deg,flat.longitude_deg),abs=.15)

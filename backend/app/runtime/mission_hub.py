@@ -2,7 +2,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from app.domain.models.mission_execution import MissionExecution, InterruptionReason
+from app.domain.models.mission_execution import MissionExecution, InterruptionReason, RouteProgress
 from app.domain.models.mission_state import FlightActivity, HoldReason, MissionState
 from app.domain.models.route import Waypoint
 from app.mission.errors import MissionExecutionError
@@ -28,6 +28,7 @@ class MissionSnapshot:
     hold_reason: HoldReason | None = None
     active_revisit_candidate_id: str | None = None
     manual_control_ready: bool = False
+    route_progress: RouteProgress | None = None
 
 
 class MissionHub:
@@ -53,6 +54,7 @@ class MissionHub:
             hold_reason=execution.hold_reason,
             active_revisit_candidate_id=execution.active_revisit_candidate_id,
             manual_control_ready=execution.manual_control_ready,
+            route_progress=execution.route_progress,
             # copy error details too, since the original dictionary can still change
             runtime_error=MissionRuntimeError(
                 code=runtime_error.code.value,

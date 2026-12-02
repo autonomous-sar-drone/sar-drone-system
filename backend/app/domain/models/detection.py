@@ -63,7 +63,7 @@ class CaptureViewpoint:
         if not all(math.isfinite(v) for v in (
             self.latitude_deg, self.longitude_deg, self.altitude_m, self.yaw_rad,
         )) or not (-90 <= self.latitude_deg <= 90 and -180 <= self.longitude_deg <= 180
-                  and 0 < self.altitude_m <= 500):
+                  and -500 <= self.altitude_m <= 500):
             raise ValueError("invalid historical aircraft viewpoint")
 
 

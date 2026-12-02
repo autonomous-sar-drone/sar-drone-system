@@ -228,15 +228,13 @@ class CandidatePublisher:
             box = encounter.best_box
             # Freeze pose from the selected SOURCE frame before asynchronous JPEG encoding.
             # The pose at publication time can be in a different part of the search.
-            history = getattr(self.localizer, "history", None)
-            geometry = getattr(self.localizer, "geometry", None)
-            source_matches = (geometry is None or (
-                frame.source_id == geometry.source_id
-                and frame.horizontal_fov_rad is not None
-                and abs(frame.horizontal_fov_rad - geometry.horizontal_fov_rad) <= .002
-            ))
-            pose = (history.at_capture(frame.capture_unix_ms)
-                    if history is not None and source_matches else None)
+            capture = None
+            try:
+                if self.localizer is not None:
+                    capture = self.localizer.capture(frame)
+            except Exception:
+                LOG.exception("Candidate capture pose unavailable; publishing sighting without pose")
+            pose = capture.pose if capture is not None else None
             viewpoint = (CaptureViewpoint(pose.latitude_deg, pose.longitude_deg,
                                          pose.relative_altitude_m, pose.yaw_rad)
                          if pose is not None else None)
@@ -258,7 +256,8 @@ class CandidatePublisher:
             # Localization is supplemental; a valid sighting must still be
             # published if its pose cannot be projected for any reason.
             try:
-                location = self.localizer.estimate(frame, bounding_box) if self.localizer else None
+                location = (await asyncio.to_thread(self.localizer.estimate_from_capture, frame, bounding_box, capture)
+                            if capture is not None else None)
             except Exception:
                 LOG.exception("Candidate geolocation failed; publishing the candidate with null location")
                 location = None

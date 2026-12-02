@@ -30,6 +30,15 @@ def test_bootstrap_uses_vehicle_receiver_and_stops_it(monkeypatch) -> None:
         def get_status(self):
             return None
 
+        def get_home_position(self):
+            return None
+
+        def gps_fix_valid(self):
+            return False
+
+        def request_home_position(self):
+            raise AssertionError("Disconnected vehicle must not receive a home request")
+
     # fake the connection so the lifespan test does not need a running SITL
     monkeypatch.setattr(
         bootstrap, "create_mavlink_connection", lambda endpoint: FakeConnection()

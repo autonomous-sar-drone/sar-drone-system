@@ -13,6 +13,10 @@ class TelemetryHub:
         self._condition = asyncio.Condition()
         self._subscribers: set[asyncio.Queue[TelemetrySample]] = set()
 
+    @property
+    def latest(self) -> TelemetrySample | None:
+        return self._latest
+
     async def publish(self, sample: TelemetrySample) -> None:
         async with self._condition:
             self._latest = sample

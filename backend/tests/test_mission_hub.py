@@ -125,3 +125,20 @@ def test_flight_activity_event_fields_use_frontend_aliases() -> None:
     assert payload["activeRevisitCandidateId"] == "candidate-2"
     assert payload["manualControlReady"] is False
     assert "holdReason" not in payload
+
+
+def test_route_progress_snapshots_do_not_change_after_later_progress():
+    from app.domain.models.mission_execution import RouteProgress
+
+    hub = MissionHub()
+    queue, _ = hub.subscribe()
+    execution = make_execution()
+    execution.route_progress = RouteProgress((), 0, 3)
+    hub.publish(execution)
+    execution.route_progress = RouteProgress((0,), 1, 3)
+    hub.publish(execution)
+    assert queue.get_nowait().route_progress == RouteProgress((), 0, 3)
+    updated = queue.get_nowait()
+    _, latest = hub.subscribe()
+    assert latest == updated
+    assert updated.route_progress == RouteProgress((0,), 1, 3)

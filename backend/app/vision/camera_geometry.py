@@ -4,6 +4,8 @@ import json
 import math
 from pathlib import Path
 
+from app.vehicle.pose_history import AircraftPose
+
 DEFAULT_PATH = Path(__file__).resolve().parents[3] / "config" / "camera_geometry.json"
 
 
@@ -57,3 +59,17 @@ def load_camera_geometry(path: Path = DEFAULT_PATH) -> CameraGeometry:
         horizontal_fov_rad=float(data["horizontalFovRad"]),
         image_width_px=data["imageWidthPx"], image_height_px=data["imageHeightPx"],
     )
+
+
+def body_to_ned(x: float, y: float, z: float, pose: AircraftPose) -> tuple[float, float, float]:
+    # Roll about forward, pitch positive nose-up, yaw clockwise from north.
+    cr, sr = math.cos(pose.roll_rad), math.sin(pose.roll_rad)
+    cp, sp = math.cos(pose.pitch_rad), math.sin(pose.pitch_rad)
+    cy, sy = math.cos(pose.yaw_rad), math.sin(pose.yaw_rad)
+    # Rz(yaw) Ry(pitch) Rx(roll), in NED/FRD axes.
+    xx = x
+    yy = cr * y - sr * z
+    zz = sr * y + cr * z
+    x2 = cp * xx + sp * zz
+    z2 = -sp * xx + cp * zz
+    return cy * x2 - sy * yy, sy * x2 + cy * yy, z2

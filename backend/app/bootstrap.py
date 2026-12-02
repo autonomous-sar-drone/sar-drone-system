@@ -1,3 +1,5 @@
+import asyncio
+import os
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 
@@ -32,16 +34,19 @@ from app.core.config import (
     TARGET_ALTITUDE_TOLERANCE_M,
     TARGET_REACHED_TOLERANCE_M,
     SAR_TERRAIN_JSON,
+    SAR_COVERAGE_CELL_SIZE_M,
+    SAR_TERRAIN_CATALOG,
+    SAR_TERRAIN_HOME_DATUM,
     SAR_TERRAIN_WAYPOINT_SPACING_M,
     SAR_TERRAIN_LOOKAHEAD_M,
     SAR_RTL_MIN_HOME_ALTITUDE_M,
     SAR_RTL_MIN_CLEARANCE_M,
     SAR_RTL_TERRAIN_MARGIN_M,
 )
-from app.geospatial.terrain_grid import load_configured_terrain
+from app.runtime.terrain_readiness import TerrainReadiness
+from app.domain.models.mission_state import MissionState
 from app.domain.models.route import PlanningSettings
 from app.mission.mission_service import MissionService
-from app.mission.rtl_safety import safe_home_relative_rtl_altitude
 from app.runtime.mission_hub import MissionHub
 from app.runtime.telemetry_hub import TelemetryHub
 from app.vehicle.mavlink_telemetry import create_mavlink_connection
@@ -55,20 +60,21 @@ from app.vision.candidate_publisher import CandidatePublisher, CandidatePublicat
 from app.vehicle.pose_history import PoseHistory
 from app.vision.camera_geometry import load_camera_geometry
 from app.vision.person_localization import PersonLocalizer
+from app.vision.camera_footprint import log_live_footprints
+from app.coverage.store import CoverageStore
+from app.coverage.worker import CoverageWorker
+from app.coverage.publication import CoveragePublication
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    app.state.terrain_grid = load_configured_terrain(SAR_TERRAIN_JSON)
-    if app.state.terrain_grid is None:
-        raise RuntimeError("Terrain elevation data is required for this backend")
     telemetry_hub = TelemetryHub()
     mission_hub = MissionHub()
     connection = create_mavlink_connection(MAVLINK_ENDPOINT)
     pose_history = PoseHistory()
     vehicle = MavlinkVehicle(connection=connection, telemetry_hub=telemetry_hub,
                              pose_history=pose_history)
-    localizer = PersonLocalizer(pose_history, load_camera_geometry())
+    camera_geometry = load_camera_geometry()
 
     camera_receiver = CameraReceiver(host=CAMERA_RECEIVER_HOST, port=CAMERA_RECEIVER_PORT)
     person_detector = YoloPersonTracker(
@@ -85,6 +91,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         detector_stale_after_s=VISION_DETECTOR_STALE_AFTER_S,
     )
 
+    terrain_readiness = TerrainReadiness(
+        telemetry_hub, get_home=vehicle.get_home_position,
+        get_vehicle_status=vehicle.get_status, request_home=vehicle.request_home_position,
+        gps_fix_valid=vehicle.gps_fix_valid,
+        can_prepare=lambda: mission_service.state in {
+            MissionState.IDLE, MissionState.PLANNING, MissionState.COMPLETED,
+        },
+        simulator_path=SAR_TERRAIN_JSON, catalog_path=SAR_TERRAIN_CATALOG,
+        home_datum=SAR_TERRAIN_HOME_DATUM, max_age_s=MAX_TELEMETRY_AGE_S,
+        rtl_limits=(SAR_RTL_MIN_HOME_ALTITUDE_M, SAR_RTL_MIN_CLEARANCE_M, SAR_RTL_TERRAIN_MARGIN_M),
+    )
+    localizer = PersonLocalizer(
+        pose_history, camera_geometry, terrain_readiness.ready_grid,
+        debug=os.getenv("SAR_PERSON_LOCALIZATION_DEBUG") == "1",
+    )
     candidate_store = CandidateStore(session_id=vision_runtime.session_id)
     candidate_publisher = CandidatePublisher(
         candidate_store, confirmation_s=VISION_CANDIDATE_CONFIRMATION_S,
@@ -113,13 +134,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         landing_speed_tolerance_mps=LANDING_SPEED_TOLERANCE_MPS,
         camera_available=vision_runtime.camera_ready,
         candidate_store=candidate_store,
-        terrain_grid=app.state.terrain_grid,
+        terrain_readiness=terrain_readiness,
         terrain_step_m=SAR_TERRAIN_WAYPOINT_SPACING_M,
         terrain_lookahead_m=SAR_TERRAIN_LOOKAHEAD_M,
-        rtl_home_altitude_m=safe_home_relative_rtl_altitude(
-            app.state.terrain_grid, SAR_RTL_MIN_HOME_ALTITUDE_M,
-            SAR_RTL_MIN_CLEARANCE_M, SAR_RTL_TERRAIN_MARGIN_M,
-        ),
     )
     candidate_publisher.execution_at_capture = mission_service.execution_id_at_capture
     camera_watchdog = CameraSafetyWatchdog(
@@ -129,6 +146,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
 
     # share these instances between the HTTP routes, WebSocket, and mission monitor
+    app.state.terrain_readiness = terrain_readiness
     app.state.telemetry_hub = telemetry_hub
     app.state.mission_hub = mission_hub
     app.state.mission_service = mission_service
@@ -141,18 +159,46 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.candidate_worker = candidate_worker
     app.state.camera_watchdog = camera_watchdog
 
+    coverage_store = CoverageStore(SAR_COVERAGE_CELL_SIZE_M)
+    coverage_worker = CoverageWorker(
+        coverage_store, mission_service, camera_receiver, pose_history, camera_geometry,
+        terrain_readiness.valid_home, terrain_readiness.ready_grid, vision_runtime.camera_ready,
+        debug=os.getenv("SAR_FOOTPRINT_DEBUG") == "1",
+    )
+    app.state.coverage_store = coverage_store
+    app.state.coverage_worker = coverage_worker
+    coverage_publication = CoveragePublication(
+        coverage_store, mission_service,
+        observation_ready=lambda: vision_runtime.camera_ready() and terrain_readiness.ready_grid() is not None,
+    )
+    app.state.coverage_publication = coverage_publication
+    footprint_debug_task = None
     try:
         # one MAVLink reader handles aircraft messages and forwards position samples
         # to TelemetryHub, separate receivers could consume each other's messages
         await vehicle.start()
+        terrain_readiness.start()
         camera_receiver.start()
         candidate_worker.start()  # subscribe before first inference can be emitted
         await vision_runtime.start()
         camera_watchdog.start()
+        coverage_worker.start()
+        coverage_publication.start()
+        if os.getenv("SAR_FOOTPRINT_DEBUG") == "1":
+            footprint_debug_task = asyncio.create_task(log_live_footprints(
+                camera_receiver, pose_history, camera_geometry,
+                terrain_readiness.ready_grid, vision_runtime.camera_ready,
+            ))
         yield
     finally:
+        await coverage_publication.stop()
+        await coverage_worker.stop()
+        if footprint_debug_task is not None:
+            footprint_debug_task.cancel()
+            await asyncio.gather(footprint_debug_task, return_exceptions=True)
         # stop the safety observer before stopping mission/vehicle control
         await camera_watchdog.stop()
+        await terrain_readiness.stop()
         await mission_service.shutdown()
         await vision_runtime.stop()
         await candidate_worker.stop()

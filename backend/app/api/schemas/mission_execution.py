@@ -78,8 +78,17 @@ class RuntimeErrorResponse(BaseModel):
     details: dict[str, object]
 
 
-# WebSocket updates also carry timestamps and guidance errors, unlike HTTP replies
+class RouteProgressResponse(BaseModel):
+    completed_segment_indices: tuple[int, ...] = Field(serialization_alias="completedSegmentIndices")
+    active_segment_index: int | None = Field(serialization_alias="activeSegmentIndex")
+    total_segments: int = Field(serialization_alias="totalSegments")
+
+
+# WebSocket updates also carry timestamps, route progress and guidance errors
 class MissionUpdateData(MissionExecutionResponse):
+    route_progress: RouteProgressResponse | None = Field(
+        default=None, serialization_alias="routeProgress"
+    )
     runtime_error: RuntimeErrorResponse | None = Field(
         default=None, serialization_alias="runtimeError"
     )
@@ -114,6 +123,11 @@ def mission_update_event_from_snapshot(snapshot: MissionSnapshot) -> MissionUpda
             hold_reason=snapshot.hold_reason,
             active_revisit_candidate_id=snapshot.active_revisit_candidate_id,
             manual_control_ready=snapshot.manual_control_ready,
+            route_progress=RouteProgressResponse(
+                completed_segment_indices=snapshot.route_progress.completed_segment_indices,
+                active_segment_index=snapshot.route_progress.active_segment_index,
+                total_segments=snapshot.route_progress.total_segments,
+            ) if snapshot.route_progress is not None else None,
             runtime_error=RuntimeErrorResponse(
                 code=snapshot.runtime_error.code,
                 message=snapshot.runtime_error.message,

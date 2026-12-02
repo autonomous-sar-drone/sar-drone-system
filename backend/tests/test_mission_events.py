@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.websockets.events import router as events_router
-from app.domain.models.mission_execution import MissionExecution
+from app.domain.models.mission_execution import MissionExecution, RouteProgress
 from app.domain.models.mission_state import MissionState
 from app.domain.models.telemetry import TelemetrySample
 from app.runtime.mission_hub import MissionHub
@@ -25,6 +25,7 @@ async def events_lifespan(app: FastAPI) -> AsyncIterator[None]:
     ))
     mission_hub.publish(MissionExecution(
         execution_id="exe", plan_id="plan", state=MissionState.RUNNING,
+        route_progress=RouteProgress((0, 1), 2, 5),
     ))
     app.state.telemetry_hub = telemetry_hub
     app.state.mission_hub = mission_hub
@@ -44,11 +45,15 @@ def test_websocket_telemetry_and_mission_snapshot_and_live_state() -> None:
             assert second["type"] == "mission_update"
             assert second["data"]["missionState"] == "RUNNING"
             assert second["data"]["executionId"] == "exe"
+            assert second["data"]["routeProgress"] == {
+                "completedSegmentIndices": [0, 1], "activeSegmentIndex": 2, "totalSegments": 5,
+            }
 
             def publish_pause() -> None:
                 app.state.mission_hub.publish(MissionExecution(
                     execution_id="exe", plan_id="plan",
                     state=MissionState.PAUSED,
+                    route_progress=RouteProgress((0, 1), None, 5),
                 ))
 
             # publish after connecting to make sure the live mission event arrives
@@ -56,6 +61,9 @@ def test_websocket_telemetry_and_mission_snapshot_and_live_state() -> None:
             changed = ws.receive_json()
             assert changed["type"] == "mission_update"
             assert changed["data"]["missionState"] == "PAUSED"
+            assert changed["data"]["routeProgress"] == {
+                "completedSegmentIndices": [0, 1], "totalSegments": 5,
+            }
             # the WebSocket should remove its subscription after disconnect
             ws.close()
             for _ in range(50):
@@ -66,7 +74,9 @@ def test_websocket_telemetry_and_mission_snapshot_and_live_state() -> None:
 
         with client.websocket_connect("/ws/events") as ws:
             assert ws.receive_json()["type"] == "telemetry_update"
-            assert ws.receive_json()["data"]["missionState"] == "PAUSED"
+            data = ws.receive_json()["data"]
+            assert data["missionState"] == "PAUSED"
+            assert data["routeProgress"] == changed["data"]["routeProgress"]
             ws.close()
             for _ in range(50):
                 if client.portal.call(lambda: len(app.state.mission_hub._subscribers)) == 0:

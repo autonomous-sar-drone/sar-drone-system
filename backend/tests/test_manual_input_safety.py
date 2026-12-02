@@ -384,3 +384,15 @@ def test_separate_soft_and_hard_manual_input_timeouts():
         ManualSafetyLimits(session_silence_timeout_s=0.45)
     with pytest.raises(ValueError):
         ManualSafetyLimits(session_silence_timeout_s=float("nan"))
+
+
+def test_prepared_terrain_margin_blocks_outward_but_permits_inward_motion():
+    terrain = grid_with_heights()
+    gate = ManualInputSafety(terrain, "mission-1", "epoch-1", boundary_margin_m=10)
+    sample = telemetry(terrain, north=29)
+    arm_input(gate, sample)
+    outward = evaluate(gate, sample, 2, ManualAxes(1, 0, 0, 0))
+    assert not outward.accepted and outward.velocity == NEUTRAL_VELOCITY
+    evaluate(gate, sample, 3)
+    inward = evaluate(gate, sample, 4, ManualAxes(-1, 0, 0, 0))
+    assert inward.accepted and inward.velocity.forward_mps < 0
