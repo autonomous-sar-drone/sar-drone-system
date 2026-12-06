@@ -1,120 +1,109 @@
-# Commit 1 — Webots color camera adapter
+# Webots and ArduPilot simulation setup
 
-Our SAR repo is MIT-licensed, while the upstream ArduPilot repository uses
-GPLv3. We intentionally **do not vendor full ArduPilot controllers or world
-files** in this repo. Instead, this directory versions two small controller
-patches, a camera-world generator, a separate camera publisher owned by our
-project, and a guarded installer. It modifies the installed ArduPilot checkout
-on the user's machine after verifying the originals and taking backups.
+This guide describes the Windows Webots/backend/frontend + WSL Ubuntu ArduPilot arrangement used in the final demo. Start from a **separate, clean simulator installation**, not an existing working demonstration checkout. The provided assets and patch reproduce the collected source/configuration, but installation and live flight on a fresh machine have not been independently verified.
 
-## What is installed
+## 1. Prepare upstream software
 
-- A **new** `worlds/iris_wsl_camera.wbt`, generated from the existing
-  `iris_wsl.wbt`, with the same physics, 2 ms step, motor names, controller,
-  original WSL SITL IP and viewpoint, plus a fixed forward/downward RGB
-  `sar_camera` in the Iris `extensionSlot`. Camera translation is `0.32 0 0.05` m (forward of the Iris body), with the previously agreed fixed forward/downward tilt.
-- Small changes to the existing ArduPilot `webots_vehicle.py` and
-  `ardupilot_vehicle_controller.py` to forward image frames, leaving the
-  existing grayscale sample code, flight simulation and sensor loop intact.
-- One new `sar_camera_publisher.py`, sending JPEG to Windows FastAPI on
-  `127.0.0.1:8766` using a one-slot latest-frame queue. It copies the Webots
-  BGRA data after the simulation step and encodes on a background thread.
-- No changes to `SIM_Webots_Python.cpp/.h`, the Iris PROTO, the original
-  `iris_wsl.wbt`, parameter files, MAVLink reader, or flight-control code.
+Install Webots (the included world uses the R2025a world format; exact installed demo version was not recorded), Git, and the [ArduPilot SITL development environment](https://ardupilot.org/dev/docs/setting-up-sitl-on-linux.html) in WSL Ubuntu. Follow the upstream dependency/build instructions and activate the environment containing the SITL Python tools. Webots must use a Python interpreter with Pillow installed. Webots and the backend run on Windows in this setup.
 
-## Install (WSL Ubuntu, NOT PowerShell)
-
-With Webots and SITL stopped, change to the new Git project's directory as
-visible from WSL:
+The demonstrated upstream ArduPilot base was `1511f27194f1dcc3728270883047bdf022b3fd53`. In WSL, set `SAR_REPO` to the absolute path of the cloned SAR repository as seen from Linux (for example `/mnt/c/Users/yourname/sar-drone-system`). Use a new ArduPilot checkout:
 
 ```bash
-cd /mnt/c/Users/helic/Documents/_sem/sarProject/sar-camera-detection
-python3 simulator/webots/install.py --ardupilot ~/ardupilot-4.7.0 --check
+export SAR_REPO=/path/to/sar-drone-system
+export AP="$HOME/ardupilot-sar-demo"
+git clone https://github.com/ArduPilot/ardupilot.git "$AP"
+cd "$AP"
+git checkout --detach 1511f27194f1dcc3728270883047bdf022b3fd53
+git submodule update --init --recursive
 ```
 
-The check requires the uploaded upstream controllers to match known hashes.
-The original world may vary **only** by its `--sitl-address`, which the
-installer preserves. If it reports `BLOCKED`, **do not force the patch**;
-we need to compare your live version with the archived source first.
-
-If the check passes:
+Complete the upstream prerequisites for this checkout. Before applying anything, confirm `git status --short` is clean. The supplied [GPL patch](ardupilot-demo/README.md) contains the exact four locally modified upstream files' diffs, including clock-handling changes and the camera bridge. Apply it only at the recorded base; if the check fails, stop and inspect rather than force it:
 
 ```bash
-python3 simulator/webots/install.py --ardupilot ~/ardupilot-4.7.0 --apply
+cd "$AP"
+git apply --check "$SAR_REPO/simulator/webots/ardupilot-demo/ardupilot-local.patch"
+git apply "$SAR_REPO/simulator/webots/ardupilot-demo/ardupilot-local.patch"
+WB="$AP/libraries/SITL/examples/Webots_Python"
+cp "$SAR_REPO/simulator/webots/sar_camera_publisher.py" \
+   "$WB/controllers/ardupilot_vehicle_controller/sar_camera_publisher.py"
 ```
 
-The installer applies the stored patches to temporary copies first and
-verifies the resulting hashes. Existing controller files are backed up in
-`~/ardupilot-4.7.0/sar-camera-source-backup/<UTC timestamp>/` before changes.
-The original world remains available for rollback by switching back to
-`iris_wsl.wbt` (full controller rollback uses these backups).
+Build SITL using the upstream procedure (for example `./waf configure --board sitl` followed by `./waf copter`). The original `install.py` and camera-only patches remain available for their supported reference installation; **do not run that installer on top of the full demonstration patch**, which already contains the two controller changes. The original installer depends on specific upstream hashes and an original camera-world template.
 
-Open **`iris_wsl_camera.wbt`**, *not* the original world, in Webots:
+## 2. Install the provided Colorado Bend scenario
 
-`\\wsl.localhost\Ubuntu\home\luis\ardupilot-4.7.0\libraries\SITL\examples\Webots_Python\worlds\iris_wsl_camera.wbt`
+The example contains a 500 × 500 m terrain world (4 m grid spacing), a pedestrian and added vegetation; the paired JSON has identical elevation values and uses USGS 3DEP data. The world includes trees as embedded geometry and uses a local bush PROTO. Upstream Iris PROTO and meshes come from the pinned ArduPilot checkout. Webots fetches the referenced background/light PROTOs from its R2023a assets and the pedestrian PROTO from its R2025a assets; internet access or a populated asset cache is needed for initial preparation. Do not redistribute upstream assets without their applicable terms.
 
-## Webots Python interpreter and networking
+In the same WSL terminal:
 
-Webots runs on Windows in your setup, so its Python controller uses the Python
-interpreter configured under Webots **Tools → Preferences → Python command**.
-That interpreter needs **Pillow**, used to encode RGB JPEG. Check with
-`python -c "from PIL import Image"` in that interpreter and install Pillow
-there if missing. If absent, the controller prints a camera-disabled warning,
-leaving the flight bridge operational.
+```bash
+SC="$SAR_REPO/simulator/webots/scenarios/colorado_bend"
+WB="$AP/libraries/SITL/examples/Webots_Python"
+WIN_IP=$(ip route | awk '/^default / {print $3; exit}')
+WSL_IP=$(ip -4 route get "$WIN_IP" | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')
+printf 'Windows host: %s
+WSL address: %s
+' "$WIN_IP" "$WSL_IP"
+```
 
-The backend in your previous integration tests also ran on Windows, making
-`127.0.0.1:8766` the simplest camera connection. If the backend moves to WSL
-or another machine, change the camera destination host in the generated
-world's `controllerArgs` and configure `CAMERA_RECEIVER_HOST/PORT` in FastAPI.
-Do not expose the raw local socket to untrusted networks; it is not encrypted
-or authenticated.
+Check that both addresses are correct for your network before continuing. The repository world uses the placeholder `SAR_WSL_IP`. The commands below substitute your current WSL address in the installed copy only, preserving the repository template. Stop Webots and SITL before copying files.
 
-The original world contains an environment-specific WSL `--sitl-address`. The
-installer copies **the current original world's** address into the camera
-world. Confirm it is appropriate for your current WSL networking. It is
-**not** the same as the camera destination host.
+```bash
+cp "$SC/protos/SARLowPolyBush.proto" "$WB/protos/"
+cp "$SC/params/iris_fixed.parm" "$WB/params/"
+sed "s/SAR_WSL_IP/$WSL_IP/g" \
+  "$SC/worlds/colorado_bend_500_aligned_flatpad.wbt" \
+  > "$WB/worlds/colorado_bend_500_aligned_flatpad.wbt"
+```
 
-## Run the camera test, without YOLO or the browser
+Keep the repository's `terrain_flatpad.json` paired with this world. Do not substitute the Manor Prairie reference grid. No developer-specific directories are required. To generate a different site, follow [terrain/scenery generation](../../tools/terrain/README_SCENERY.md), use the generated manifest's home position and matched terrain grid, and separately validate the launch surface and flight behavior. The generator does not guarantee a flat launch pad or obstacle clearance.
 
-1. Start known-good SITL with its existing parameter-file order and open
-   `iris_wsl_camera.wbt`. Do **not** tune ArduPilot parameters as part of
-   camera Commit 1.
-2. Stop FastAPI for the first test so port 8766 is free.
-3. In the Windows project's backend `.venv`:
+## 3. Start the simulator and application
 
-   ```powershell
-   cd C:\Users\helic\Documents\_sem\sarProject\sar-camera-detection\backend
-   python -m scripts.capture_camera_sample --seconds 15 --output "$env:TEMP\sar-camera-test.jpg"
-   ```
+Open the installed world in Windows Webots (for WSL Ubuntu, browse to `\\wsl.localhost\Ubuntu\home\<your-user>\ardupilot-sar-demo\libraries\SITL\examples\Webots_Python\worlds\colorado_bend_500_aligned_flatpad.wbt`). Run in real-time mode. In the prepared ArduPilot environment in WSL:
 
-4. The probe reports frame count, IDs, dimensions and current connection. Open
-   the saved JPEG and verify color, downward/forward view and changes as the
-   drone moves. The Webots camera is **640×360**, initially **10 FPS**, JPEG
-   quality **80**, horizontal FOV **1.10 rad**, with a **0.70 rad positive Y
-   rotation** (roughly 40° below local +X). This geometry is provisional and
-   must be checked visually; do not assume its geolocation transform verified.
-5. Stop the probe, then run FastAPI. It should log `Camera receiver listening`,
-   `Camera producer connected` and `Camera received frame ...`. The backend
-   keeps the newest `CapturedFrame` in `app.state.camera_receiver`; there is
-   intentionally **no public camera-stream HTTP endpoint yet** (Commit 2).
-6. Fly a brief known-good route, watch telemetry/controller responsiveness,
-   and perform a clean RTL. If flight instability appears, preserve logs and
-   stop before committing. This test cannot be performed in the packaging
-   environment.
+```bash
+cd "$AP"
+WIN_IP=$(ip route | awk '/^default / {print $3; exit}')
+SC="$SAR_REPO/simulator/webots/scenarios/colorado_bend"
+Tools/autotest/sim_vehicle.py -v ArduCopter -w \
+  --model webots-python \
+  --custom-location=31.0058400,-98.4521800,365.4,0 \
+  --add-param-file=Tools/autotest/default_params/copter.parm \
+  --add-param-file="$SC/params/iris_fixed.parm" \
+  --add-param-file="$SC/params/colorado_bend_rtl_test.parm" \
+  --sim-address="$WIN_IP"
+```
 
-## What the frames contain
+`-w` resets simulator parameter state. The three experimental parameter files in the original developer launch were empty at collection and are omitted. The final configuration uses native home-relative RTL at 50 m and conservative waypoint speed; search altitude is controlled separately by the backend. The original tuning is simulation-specific, not a physical-aircraft recommendation. The saved world is paired with SITL home latitude/longitude and a 365.4 m launch reference. Confirm SITL and Webots initialize successfully before requesting flight.
 
-The source-independent backend frame has `sourceId`, `frameId`, original JPEG,
-resolution, Webots `simulationTimeS`, approximate `captureUnixMs`, and
-`horizontalFovRad`. The fixed camera translation/rotation are versioned in
-the world-generation script. Captured wall-clock time does **not** yet prove
-alignment with the vehicle's MAVLink pose samples. Commit 6 will address
-pose matching and per-person ground projection; the later terrain slice can
-supply terrain elevation without changing the camera transport.
+### Model preparation
 
-## Intentional limits
+Install the Python requirements and frontend dependencies as described in the [main README](../../README.md). From the repository root in PowerShell, prepare the model while connected to the internet:
 
-No MJPEG viewer, YOLO, tracker, candidates, geolocation, Phase 2 manual controls,
-terrain generation or camera-loss auto RTL in Commit 1. A real-drone camera
-source is not implemented. Later camera failure handling must use the
-backend-source 5-second watchdog, not a browser-only connection issue.
+```powershell
+.\.venv\Scripts\python.exe -c "from ultralytics import YOLO; YOLO('yolo11n.pt')"
+$env:VISION_YOLO_MODEL = (Resolve-Path .\yolo11n.pt).Path
+```
+
+Use the actual weights location if different. The weights are deliberately not committed. The optional Ultralytics detector and weights have separate licensing; CPU inference is the default. Use the same PowerShell session for backend startup if setting the model variable. Start the backend and frontend using the root README commands. The backend expects MAVLink at `tcp:127.0.0.1:5762` and camera frames on Windows TCP `127.0.0.1:8766`; verify WSL networking/port forwarding and adjust the endpoint if necessary. Do not expose these unauthenticated services to untrusted networks.
+
+### Configuration and checks
+
+| Setting | Meaning / default |
+| --- | --- |
+| `SAR_TERRAIN_JSON` | Absolute path to the world-matched JSON. Unset `SAR_TERRAIN_CATALOG` and `SAR_TERRAIN_HOME_DATUM` for Webots. |
+| `MAVLINK_ENDPOINT` | `tcp:127.0.0.1:5762` |
+| `CAMERA_RECEIVER_HOST`, `CAMERA_RECEIVER_PORT` | `127.0.0.1`, `8766` |
+| `VISION_YOLO_MODEL`, `VISION_YOLO_DEVICE` | `yolo11n.pt`, `cpu` |
+| `SAR_COVERAGE_CELL_SIZE_M` | 2 m |
+| `SAR_BACKEND_URL` | Frontend proxy target, `http://localhost:8000` by default |
+| `VITE_MAP_STYLE_URL` | Optional alternative map style; default tiles require internet |
+
+The world camera matches `config/camera_geometry.json`: 0.32 m forward, 0.05 m up, 60° downward, 640×360, 1.10 rad horizontal FOV, 10 FPS. Camera TCP transport is separate from MAVLink. The Python controller publishes JPEG frames without performing camera API calls on the network thread. Check telemetry, camera and detector status and `/api/terrain/status` before starting a route. With the normal backend stopped, a camera-only probe can be run from `backend/` with `python -m scripts.capture_camera_sample --seconds 15 --output sample.jpg`. Stop the probe before restarting FastAPI.
+
+The bundled world has matching bare-earth elevation data; vegetation is not represented as an obstacle in the backend terrain grid. Offline terrain preparation is not the same as offline basemap availability or physical obstacle avoidance. See the main README for scope and limitations.
+
+## Provenance and licensing
+
+The world, grid, bush and parameters were collected from the December 6 demonstration environment; the world differs from the captured copy only by replacing its machine-specific SITL address. The grid and world each contain 15,876 identical elevation samples. Source terrain: USGS 3DEP ImageServer, EPSG:4326; scenery includes estimated vegetation, not surveyed obstacle positions. The patch is provided with its upstream GPL license in `ardupilot-demo/`. Project-owned assets and code are covered by the root MIT license; upstream ArduPilot/Webots assets and external model dependencies remain separately licensed. No original upstream meshes, model weights, full ArduPilot checkout or local logs are bundled.
