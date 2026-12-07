@@ -1,14 +1,16 @@
 # Operator console (frontend)
 
 React + TypeScript + Vite operator interface for the Autonomous SAR Drone System.
-Current scope: live telemetry from `/ws/events` (W05) and the search-area drawing plus
-route-preview workflow against `POST /api/routes/preview` (W06).
+Final scope includes search planning, mission control, live telemetry and AGL, camera and
+detection review, manual flight and control handoff, historical viewpoint revisiting,
+coverage and route progress, and terrain readiness. See the [root README](../README.md)
+for the full system setup and validation results.
 
 ## Run it
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev            # http://localhost:5173
 ```
 
@@ -17,6 +19,7 @@ Point it elsewhere with `SAR_BACKEND_URL=http://host:port npm run dev`.
 
 ### Without the backend
 
+The development mock does not reproduce the complete final flight system.
 `scripts/mock-events-server.mjs` speaks the same `/ws/events` and `/api/routes/preview`
 contracts. It flies a lawnmower pattern at 2 m/s and 25 m, and generates real back-and-forth
 routes (or the documented errors) for drawn search areas. Run it instead of FastAPI:
@@ -52,8 +55,7 @@ Copy `.env.example` to `.env.local` (git-ignored). Supported values:
 | `VITE_MAP_STYLE_URL` | development OSM tiles | MapLibre style URL; set to a locally served style for offline use |
 | `VITE_MAP_CENTER` | `30.2291,-97.7555` | Where the map opens before telemetry arrives |
 
-The default basemap uses public OpenStreetMap tiles and is **development only**. The
-production console must work offline, so the style source is isolated in
+The default basemap uses public OpenStreetMap tiles and is **development only**. Offline basemap assets are not bundled. The style source is isolated in
 `src/features/map/mapConfig.ts` and replaceable through `VITE_MAP_STYLE_URL`.
 
 ## Layout
